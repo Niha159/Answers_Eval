@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+
+{% block title %}Step 1 · Model answer{% endblock %}
+
+{% block content %}
+  {% set current_step = "model" %}
+  {% set current_index = 0 %}
+  {% include "partials_progress.html" %}
+
+  <section class="card card-lg">
+    <div class="card-head">
+      <h1 class="h1">Upload model answer key</h1>
+      <p class="muted">Upload a single file (JPG, PNG, PDF).</p>
+    </div>
+
+    {% if error %}
+      <div class="alert alert-error">{{ error }}</div>
+    {% endif %}
+
+    <form action="/wizard/model" method="post" enctype="multipart/form-data" class="form">
+      <label class="field">
+        <span class="field-label">Model Answer Key (single file)</span>
+        <input class="input" type="file" name="model_answer" accept=".jpg,.jpeg,.png,.pdf" required />
+      </label>
+
+      <div class="actions">
+        <a class="btn btn-ghost" href="/">Back</a>
+        <button class="btn btn-primary" type="submit">Continue</button>
+      </div>
+    </form>
+  </section>
+{% endblock %}
+

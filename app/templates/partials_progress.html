@@ -1,0 +1,19 @@
+{% set steps = [
+  {"id":"model","label":"Model answer"},
+  {"id":"students","label":"Student answers"},
+  {"id":"marks","label":"Marks & evaluate"},
+  {"id":"results","label":"Results"}
+] %}
+
+<div class="progress">
+  {% for s in steps %}
+    <div class="progress-step {{ 'active' if current_step == s.id else '' }} {{ 'done' if loop.index0 < current_index else '' }}">
+      <div class="dot">{{ loop.index }}</div>
+      <div class="label">{{ s.label }}</div>
+    </div>
+    {% if not loop.last %}
+      <div class="progress-line"></div>
+    {% endif %}
+  {% endfor %}
+</div>
+

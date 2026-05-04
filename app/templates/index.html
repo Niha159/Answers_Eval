@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Student Descriptive Answer Evaluation System</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>Student Descriptive Answer Evaluation</h1>
+    <p class="sub">Upload model answer and student answer sheets (JPG, PNG, PDF).</p>
+
+    <form action="/evaluate" method="post" enctype="multipart/form-data" class="card">
+      <label>Model Answer Key (Single File)</label>
+      <input type="file" name="model_answer" accept=".jpg,.jpeg,.png,.pdf" required />
+
+      <label>Student Answer Sheets (Multiple Files)</label>
+      <input type="file" name="student_answers" accept=".jpg,.jpeg,.png,.pdf" multiple required />
+
+      <label>Full Marks</label>
+      <input type="number" name="full_marks" value="10" min="1" step="0.5" required />
+
+      <button type="submit">Evaluate Answers</button>
+    </form>
+
+    {% if error %}
+    <section class="card error">
+      <h2>Error</h2>
+      <p>{{ error }}</p>
+    </section>
+    {% endif %}
+
+    {% if results is not none %}
+    <section class="card" id="results">
+      <h2>Evaluation Results</h2>
+      <p class="sub">Step 1: Handwritten answer is converted to digital text using OCR. Step 2: Marks are calculated from that extracted text.</p>
+      {% if results|length == 0 %}
+      <p>No student answer files were received. Please re-select the student files and try again.</p>
+      {% else %}
+      <table>
+        <thead>
+          <tr>
+            <th>Student File</th>
+            <th>Similarity</th>
+            <th>OCR Quality</th>
+            <th>Band</th>
+            <th>Marks</th>
+            <th>Extracted Digital Text (OCR)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in results %}
+          <tr>
+            <td>{{ item.student_file }}</td>
+            <td>{{ item.similarity }}</td>
+            <td>{{ item.ocr_quality }}</td>
+            <td>{{ item.band }}</td>
+            <td>{{ item.marks }}</td>
+            <td>
+              <details open>
+                <summary>OCR text (raw + corrected + cleaned)</summary>
+                <p><strong>Raw OCR:</strong> {{ item.student_raw_text or "No text extracted from image" }}</p>
+                <p><strong>Corrected English text:</strong> {{ item.student_corrected_text or "No corrected text available" }}</p>
+                <p><strong>Cleaned text used for scoring:</strong> {{ item.student_text or "No cleaned text available" }}</p>
+                {% if item.needs_manual_review %}
+                <p><strong>Note:</strong> OCR quality is too low for fair automatic marking. Use a clearer image or verify manually.</p>
+                {% endif %}
+              </details>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+    </section>
+    <script>
+      // After POST /evaluate, auto-jump to results section.
+      document.getElementById("results")?.scrollIntoView({ behavior: "smooth" });
+    </script>
+    {% endif %}
+  </main>
+</body>
+</html>

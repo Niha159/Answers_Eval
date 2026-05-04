@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+jinja2
+python-multipart
+pytesseract
+Pillow
+pdf2image
+pymupdf
+sentence-transformers
+scikit-learn
+numpy
+google-cloud-vision
+pyspellchecker

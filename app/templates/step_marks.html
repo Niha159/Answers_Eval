@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+
+{% block title %}Step 3 · Marks & evaluate{% endblock %}
+
+{% block content %}
+  {% set current_step = "marks" %}
+  {% set current_index = 2 %}
+  {% include "partials_progress.html" %}
+
+  <section class="card card-lg">
+    <div class="card-head">
+      <h1 class="h1">Full marks & evaluate</h1>
+      <p class="muted">Choose full marks and run the evaluation.</p>
+    </div>
+
+    {% if error %}
+      <div class="alert alert-error">{{ error }}</div>
+    {% endif %}
+
+    <div class="summary">
+      <div class="summary-item">
+        <div class="summary-k">Model answer</div>
+        <div class="summary-v">{{ state.model_path and "Uploaded" or "Missing" }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-k">Students</div>
+        <div class="summary-v">{{ state.student_paths and (state.student_paths|length) or 0 }} files</div>
+      </div>
+    </div>
+
+    <form action="/wizard/evaluate" method="post" class="form">
+      <label class="field">
+        <span class="field-label">Full Marks</span>
+        <input class="input" type="number" name="full_marks" value="{{ state.full_marks or 10 }}" min="1" step="0.5" required />
+      </label>
+
+      <div class="actions">
+        <a class="btn btn-ghost" href="/wizard/students">Back</a>
+        <button class="btn btn-primary" type="submit">Evaluate answers</button>
+      </div>
+    </form>
+  </section>
+{% endblock %}
+

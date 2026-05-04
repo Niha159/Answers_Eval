@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard · All Results{% endblock %}
+
+{% block content %}
+  <section class="card card-lg">
+    <div class="card-head">
+      <h1 class="h1">All Results</h1>
+      <p class="muted">Stored fields: USN, similarity, marks, full marks.</p>
+    </div>
+    {% if message %}
+      <div class="alert">{{ message }}</div>
+    {% endif %}
+
+    <div class="actions">
+      <a class="btn btn-primary" href="/dashboard/results/download">Download CSV</a>
+    </div>
+
+    <form action="/dashboard/results/delete" method="post" class="form">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Select</th>
+              <th>Timestamp</th>
+              <th>USN</th>
+              <th>Similarity</th>
+              <th>Marks</th>
+              <th>Full Marks</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% if records %}
+              {% for row in records %}
+                <tr>
+                  <td><input type="checkbox" name="selected_rows" value="{{ row.__idx }}" /></td>
+                  <td>{{ row.timestamp }}</td>
+                  <td>{{ row.usn or "-" }}</td>
+                  <td>{{ row.similarity }}</td>
+                  <td>{{ row.marks }}</td>
+                  <td>{{ row.full_marks }}</td>
+                </tr>
+              {% endfor %}
+            {% else %}
+              <tr>
+                <td colspan="6">No results saved yet.</td>
+              </tr>
+            {% endif %}
+          </tbody>
+        </table>
+      </div>
+      <div class="actions">
+        <button class="btn btn-ghost" type="submit">Delete Selected</button>
+      </div>
+    </form>
+  </section>
+{% endblock %}
+

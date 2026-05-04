@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+
+{% block title %}Step 2 · Student answers{% endblock %}
+
+{% block content %}
+  {% set current_step = "students" %}
+  {% set current_index = 1 %}
+  {% include "partials_progress.html" %}
+
+  <section class="card card-lg">
+    <div class="card-head">
+      <h1 class="h1">Upload student answer sheets</h1>
+      <p class="muted">Upload one or more files (JPG, PNG, PDF).</p>
+    </div>
+
+    {% if error %}
+      <div class="alert alert-error">{{ error }}</div>
+    {% endif %}
+
+    <div class="summary">
+      <div class="summary-item">
+        <div class="summary-k">Model answer</div>
+        <div class="summary-v">{{ state.model_path and "Uploaded" or "Missing" }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-k">Students</div>
+        <div class="summary-v">{{ state.student_paths and (state.student_paths|length) or 0 }} files</div>
+      </div>
+    </div>
+
+    <form action="/wizard/students" method="post" enctype="multipart/form-data" class="form">
+      <label class="field">
+        <span class="field-label">Student Answer Sheets (multiple files)</span>
+        <input class="input" type="file" name="student_answers" accept=".jpg,.jpeg,.png,.pdf" multiple required />
+        <span class="muted">Tip: select multiple at once, or add files one-by-one.</span>
+      </label>
+      <div id="extra-student-files" class="form"></div>
+      <button class="btn btn-ghost" type="button" id="add-student-file-btn">Add another file</button>
+      <script>
+        (() => {
+          const extraWrap = document.getElementById("extra-student-files");
+          const addBtn = document.getElementById("add-student-file-btn");
+          addBtn?.addEventListener("click", () => {
+            const wrapper = document.createElement("label");
+            wrapper.className = "field";
+            wrapper.innerHTML = '<span class="field-label">Additional student file</span><input class="input" type="file" name="student_answers" accept=".jpg,.jpeg,.png,.pdf" required />';
+            extraWrap.appendChild(wrapper);
+          });
+        })();
+      </script>
+      <label class="field">
+        <span class="field-label">USN list (one USN per line, same order as selected files)</span>
+        <textarea class="input" name="usn_list" rows="4" placeholder="22CS001&#10;22CS002&#10;22CS003">{{ usn_list or "" }}</textarea>
+      </label>
+
+      <div class="actions">
+        <a class="btn btn-ghost" href="/wizard/model">Back</a>
+        <button class="btn btn-primary" type="submit">Continue</button>
+      </div>
+    </form>
+  </section>
+{% endblock %}
+

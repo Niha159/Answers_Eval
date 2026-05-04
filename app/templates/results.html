@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+
+{% block title %}Results{% endblock %}
+
+{% block content %}
+  {% set current_step = "results" %}
+  {% set current_index = 3 %}
+  {% include "partials_progress.html" %}
+
+  {% if error %}
+    <div class="alert alert-error">{{ error }}</div>
+  {% endif %}
+  {% if saved_path %}
+    <div class="alert">Saved to dashboard store. <a href="/dashboard/results">Open All Results</a></div>
+  {% endif %}
+
+  <section class="card card-lg" id="results">
+    <div class="card-head">
+      <h1 class="h1">Evaluation results</h1>
+      <p class="muted">Meaning-based scoring using OCR + sentence embeddings.</p>
+    </div>
+
+    <div class="summary">
+      <div class="summary-item">
+        <div class="summary-k">Students</div>
+        <div class="summary-v">{{ results|length }} files</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-k">Full marks</div>
+        <div class="summary-v">{{ state.full_marks }}</div>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>USN</th>
+            <th>Student File</th>
+            <th>Similarity</th>
+            <th>OCR Quality</th>
+            <th>Band</th>
+            <th>Marks</th>
+            <th>Extracted Digital Text (OCR)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in results %}
+          <tr>
+            <td>{{ item.usn or "-" }}</td>
+            <td>{{ item.student_file }}</td>
+            <td>{{ item.similarity }}</td>
+            <td>{{ item.ocr_quality }}</td>
+            <td>{{ item.band }}</td>
+            <td>{{ item.marks }}</td>
+            <td class="mono">
+              <details>
+                <summary>View OCR text</summary>
+                <p><strong>Raw OCR:</strong> {{ item.student_raw_text or "No text extracted" }}</p>
+                <p><strong>Corrected English:</strong> {{ item.student_corrected_text or "No corrected text" }}</p>
+                <p><strong>Cleaned (used for scoring):</strong> {{ item.student_text or "No cleaned text" }}</p>
+                {% if item.needs_manual_review %}
+                  <p><strong>Note:</strong> OCR quality is low. Consider manual verification or clearer scans.</p>
+                {% endif %}
+              </details>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="actions">
+      <a class="btn btn-ghost" href="/wizard/model">Start over</a>
+      <a class="btn btn-primary" href="/wizard/students">Evaluate more students</a>
+    </div>
+  </section>
+
+  <script>
+    document.getElementById("results")?.scrollIntoView({ behavior: "smooth" });
+  </script>
+{% endblock %}
+

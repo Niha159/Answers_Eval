@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}Answer Evaluation{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-mark">AI</div>
+        <div class="brand-text">
+          <div class="brand-title">Automatic AI Evaluation System</div>
+          <div class="brand-sub">Student Descriptive Answer Evaluation</div>
+        </div>
+      </div>
+      <nav class="topnav">
+        <a class="link" href="/">Home</a>
+        <a class="link" href="/dashboard/results">📊 All Results</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+    </div>
+  </footer>
+</body>
+</html>
+

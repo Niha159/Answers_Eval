@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+
+{% block title %}Automatic AI Evaluation System{% endblock %}
+
+{% block content %}
+  <section class="hero">
+    <div class="hero-card">
+      <h1 class="hero-title">Automatic AI Evaluation System</h1>
+      <p class="hero-sub">
+        Upload your model answer and student answer sheets (JPG, PNG, PDF). We’ll extract text using OCR and compute meaning-based similarity to assist marking.
+      </p>
+      <div class="hero-actions hero-actions-center">
+        <a class="btn btn-primary" href="/wizard/model">Get started</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="grid-3">
+    <div class="card">
+      <h2 class="h2">Step 1</h2>
+      <p class="muted">Upload the model answer key.</p>
+    </div>
+    <div class="card">
+      <h2 class="h2">Step 2</h2>
+      <p class="muted">Upload one or more student answer sheets.</p>
+    </div>
+    <div class="card">
+      <h2 class="h2">Step 3</h2>
+      <p class="muted">Enter full marks and evaluate to see results.</p>
+    </div>
+  </section>
+{% endblock %}
+
