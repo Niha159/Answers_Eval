@@ -19,6 +19,7 @@ class WizardState:
     model_path: str | None = None
     student_paths: list[str] | None = None
     student_usns: list[str] | None = None
+    student_names: list[str] | None = None
     full_marks: float | None = None
 
 
@@ -81,12 +82,18 @@ def put_student_files(wizard_id: str, files: list[tuple[str, bytes]]) -> list[st
         paths.append(str(dest))
     state.student_paths = paths
     state.student_usns = None
+    state.student_names = None
     return paths
 
 
 def set_student_usns(wizard_id: str, usns: list[str]) -> None:
     state = _STORE[wizard_id]
     state.student_usns = usns
+
+
+def set_student_names(wizard_id: str, names: list[str]) -> None:
+    state = _STORE[wizard_id]
+    state.student_names = names
 
 
 def set_full_marks(wizard_id: str, full_marks: float) -> None:

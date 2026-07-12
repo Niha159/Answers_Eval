@@ -11,3 +11,4 @@ scikit-learn
 numpy
 google-cloud-vision
 pyspellchecker
+openpyxl

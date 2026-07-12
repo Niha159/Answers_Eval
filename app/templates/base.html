@@ -24,6 +24,15 @@
   </header>
 
   <main class="container">
+    {% if not has_gemini_key() %}
+    <div class="alert alert-error" style="background: rgba(239, 68, 68, 0.1); border-left: 5px solid var(--danger); color: #ef4444; padding: 1rem; border-radius: 12px; margin-bottom: 1.5rem; font-size: 0.95rem; line-height: 1.5;">
+      <strong>⚠️ Google Gemini API Key is Not Set</strong>
+      <p style="margin: 0.25rem 0 0.5rem 0; color: #cbd5e1; font-weight: normal;">
+        The application is currently falling back to Tesseract OCR, which cannot read handwriting and will assign <strong>0 marks</strong>.
+      </p>
+      To enable high-accuracy handwriting recognition, please obtain a free key from <a href="https://aistudio.google.com/" target="_blank" style="color: #60a5fa; text-decoration: underline; font-weight: bold;">Google AI Studio</a> and set the `GEMINI_API_KEY` in your `.env` file in the project directory.
+    </div>
+    {% endif %}
     {% block content %}{% endblock %}
   </main>
 

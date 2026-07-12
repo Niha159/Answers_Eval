@@ -1,2 +1,10 @@
-timestamp,usn,similarity,marks,full_marks
-2026-05-03 14:02:28,23cs128,0.7281,81.95,100.0
+timestamp,usn,student_name,similarity,marks,full_marks
+2026-07-07 16:44:07,23cs128,sahana shetty,0.0,0.0,30.0
+2026-07-07 16:48:32,23cs128,sahana shetty,0.0,0.0,30.0
+2026-07-07 16:51:00,23cs128,sahana shetty,0.0,0.0,15.0
+2026-07-07 17:13:26,23cs128,sahana shetty,0.0,0.0,30.0
+2026-07-07 17:23:44,23cs128,sahana shety,0.0,0.0,100.02000000000001
+2026-07-07 17:36:09,23cs128,sahana shetty,0.0,0.0,100.02000000000001
+2026-07-07 17:49:08,23cs103,prathvi,0.0,0.0,20.0
+2026-07-07 18:52:07,23cs128,sahana shetty,0.008,0.12,12.0
+2026-07-07 18:55:15,23cs128,sahana shetty,0.903,10.8,12.0

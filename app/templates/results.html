@@ -17,17 +17,20 @@
   <section class="card card-lg" id="results">
     <div class="card-head">
       <h1 class="h1">Evaluation results</h1>
-      <p class="muted">Meaning-based scoring using OCR + sentence embeddings.</p>
+      <p class="muted">Question-by-question scoring and automatic grading details.</p>
     </div>
 
-    <div class="summary">
+    <div class="summary" style="margin-bottom: 20px;">
       <div class="summary-item">
-        <div class="summary-k">Students</div>
-        <div class="summary-v">{{ results|length }} files</div>
+        <div class="summary-k">Students Evaluated</div>
+        <div class="summary-v">{{ results|length }} students</div>
       </div>
       <div class="summary-item">
-        <div class="summary-k">Full marks</div>
-        <div class="summary-v">{{ state.full_marks }}</div>
+        <div class="summary-k">Consolidated Reports</div>
+        <div class="summary-v">
+          <a class="btn btn-primary btn-sm" href="/wizard/download/summary" style="padding: 4px 8px; font-size: 0.9em; text-decoration: none;">Download Class Summary Excel</a>
+          <a class="btn btn-primary btn-sm" href="/wizard/download/zip" style="padding: 4px 8px; font-size: 0.9em; text-decoration: none; margin-left: 8px;">Download All Student ZIP</a>
+        </div>
       </div>
     </div>
 
@@ -36,32 +39,86 @@
         <thead>
           <tr>
             <th>USN</th>
-            <th>Student File</th>
-            <th>Similarity</th>
-            <th>OCR Quality</th>
-            <th>Band</th>
-            <th>Marks</th>
-            <th>Extracted Digital Text (OCR)</th>
+            <th>Student Name</th>
+            <th>Subject</th>
+            <th>Marks Awarded</th>
+            <th>Percentage</th>
+            <th>Performance</th>
+            <th>Grade</th>
+            <th>Excel Report</th>
+            <th>Detailed Evaluation</th>
           </tr>
         </thead>
         <tbody>
           {% for item in results %}
           <tr>
-            <td>{{ item.usn or "-" }}</td>
-            <td>{{ item.student_file }}</td>
-            <td>{{ item.similarity }}</td>
-            <td>{{ item.ocr_quality }}</td>
-            <td>{{ item.band }}</td>
-            <td>{{ item.marks }}</td>
-            <td class="mono">
-              <details>
-                <summary>View OCR text</summary>
-                <p><strong>Raw OCR:</strong> {{ item.student_raw_text or "No text extracted" }}</p>
-                <p><strong>Corrected English:</strong> {{ item.student_corrected_text or "No corrected text" }}</p>
-                <p><strong>Cleaned (used for scoring):</strong> {{ item.student_text or "No cleaned text" }}</p>
-                {% if item.needs_manual_review %}
-                  <p><strong>Note:</strong> OCR quality is low. Consider manual verification or clearer scans.</p>
-                {% endif %}
+            <td><strong>{{ item.usn }}</strong></td>
+            <td>{{ item.student_name }}</td>
+            <td>{{ item.subject }}</td>
+            <td><strong>{{ item.total_marks_awarded }}</strong> / {{ item.total_max_marks }}</td>
+            <td>{{ item.overall_percentage }}%</td>
+            <td>
+              <span class="badge performance-{{ item.overall_performance|lower|replace(' ', '-') }}" style="padding: 2px 6px; border-radius: 4px; font-weight: bold; background-color: #e2e8f0;">
+                {{ item.overall_performance }}
+              </span>
+            </td>
+            <td><strong>{{ item.grade }}</strong></td>
+            <td>
+              <a href="/wizard/download/student/{{ item.excel_filename }}" class="btn btn-ghost btn-sm" style="padding: 4px 8px; font-size: 0.9em; text-decoration: none;">Download Excel</a>
+            </td>
+            <td>
+              <details style="cursor: pointer; padding: 4px;">
+                <summary style="font-weight: bold; color: #1F4E79;">View Details ({{ item.questions|length }} Questions)</summary>
+                <div style="cursor: default; padding: 12px; background: #f8fafc; border-radius: 6px; border: 1px solid #e2e8f0; margin-top: 8px; font-family: sans-serif;">
+                  <h4 style="margin-top: 0; color: #1F4E79;">Question-wise Evaluation Table</h4>
+                  <table style="width: 100%; border-collapse: collapse; margin-bottom: 12px;">
+                    <thead>
+                      <tr style="background: #e2e8f0;">
+                        <th style="border: 1px solid #cbd5e1; padding: 6px; text-align: center;">Q No</th>
+                        <th style="border: 1px solid #cbd5e1; padding: 6px; text-align: right;">Max Marks</th>
+                        <th style="border: 1px solid #cbd5e1; padding: 6px; text-align: right;">Marks Awarded</th>
+                        <th style="border: 1px solid #cbd5e1; padding: 6px; text-align: right;">Percentage</th>
+                        <th style="border: 1px solid #cbd5e1; padding: 6px; text-align: left;">Remarks</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {% for q in item.questions %}
+                      <tr>
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: center;"><strong>{{ q.q_num }}</strong></td>
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: right;">{{ q.max_marks }}</td>
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: right; font-weight: bold;">{{ q.marks_awarded }}</td>
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: right;">{{ q.percentage|round(1) }}%</td>
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: left;">{{ q.remarks }}</td>
+                      </tr>
+                      <tr style="background-color: #ffffff;">
+                        <td colspan="5" style="border: 1px solid #cbd5e1; padding: 10px; font-size: 0.9em; color: #475569; line-height: 1.4;">
+                          <div style="margin-bottom: 4px;"><strong>Question:</strong> {{ q.question_text }}</div>
+                          <div style="margin-bottom: 4px;"><strong>Model Answer:</strong> <span style="font-style: italic;">{{ q.model_answer }}</span></div>
+                          <div><strong>Student Answer:</strong> <span style="font-weight: 500; color: #0f172a;">{{ q.student_answer or "No answer provided" }}</span></div>
+                        </td>
+                      </tr>
+                      {% endfor %}
+                      <tr style="background: #e2e8f0; font-weight: bold;">
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: center;">Total</td>
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: right;">{{ item.total_max_marks }}</td>
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: right;">{{ item.total_marks_awarded }}</td>
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: right;">{{ item.overall_percentage }}%</td>
+                        <td style="border: 1px solid #cbd5e1; padding: 6px; text-align: left;">-</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  
+                  <div style="font-size: 0.85em; color: #64748b;">
+                    <strong>OCR Scan Quality:</strong> {{ (item.ocr_quality * 100)|round(1) }}% 
+                    {% if item.needs_manual_review %}
+                      <span style="color: #ef4444; font-weight: bold;">(Manual review recommended - low quality)</span>
+                      <div style="margin-top: 10px; padding: 10px; background: rgba(239, 68, 68, 0.08); border-left: 4px solid var(--danger); border-radius: 6px; color: #991b1b; text-align: left; line-height: 1.4;">
+                        <strong>Notice</strong>: The system fell back to Tesseract OCR which could not recognize the handwritten text. As a result, the student answers were parsed as empty/low quality, and <strong>0 marks</strong> were awarded. 
+                        Please configure the <code>GEMINI_API_KEY</code> environment variable in your <code>.env</code> file to enable handwriting recognition.
+                      </div>
+                    {% endif %}
+                  </div>
+                </div>
               </details>
             </td>
           </tr>
@@ -80,4 +137,3 @@
     document.getElementById("results")?.scrollIntoView({ behavior: "smooth" });
   </script>
 {% endblock %}
-

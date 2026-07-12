@@ -53,6 +53,11 @@
         <textarea class="input" name="usn_list" rows="4" placeholder="22CS001&#10;22CS002&#10;22CS003">{{ usn_list or "" }}</textarea>
       </label>
 
+      <label class="field">
+        <span class="field-label">Name list (one name per line, same order as selected files, optional)</span>
+        <textarea class="input" name="name_list" rows="4" placeholder="John Doe&#10;Jane Smith&#10;Bob Johnson">{{ name_list or "" }}</textarea>
+      </label>
+
       <div class="actions">
         <a class="btn btn-ghost" href="/wizard/model">Back</a>
         <button class="btn btn-primary" type="submit">Continue</button>
