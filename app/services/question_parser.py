@@ -2,34 +2,30 @@ from __future__ import annotations
 
 import re
 
-# Match question headers flexibly at line starts. Supports:
-# 1., 1), 1(a), Q1, Q.1, Question 1, [Q1], (Q1), I., II), etc.
+# Exam sub-questions: 1a, 1b, 2a ... 10b (number + letter required).
 QUESTION_HEADER_PATTERN = re.compile(
     r"""
     (?im)
     ^
     \s*
-    (
-        (?:\[\s*|\(\s*)?
+    (?P<header>
+        (?:\[\s*)?
+        (?:(?:q(?:uestion)?|ques|qn)\s*[-.:]?\s*)?
+        0?(?:[1-9]|1[0-9])
         (?:
-            (?:q(?:uestion)?|ques|qn|qns|que)\s*[-.:]?\s*
-        )?
-        (?:
-            \d{1,3}(?:\s*[\.\-]?\s*[a-zA-Z])?
-            (?:\s*\([a-zA-Z0-9]+\))?
-            |
-            [ivxlcdm]{1,12}(?:\s*\([a-zA-Z0-9]+\))?
-            |
-            [a-zA-Z](?:\s*\([a-zA-Z0-9]+\))?
+            \s*[\(\.]?\s*[a-zA-Z]\s*[\)\.]?
+            | [a-zA-Z]
         )
         (?:\s*[\]\)])?
-        (?:
-            \s*[-.):]
-            |\s+
-        )
     )
+    (?=\s|[-.:)\]]|$)
     """,
-    re.IGNORECASE | re.MULTILINE | re.VERBOSE,
+    re.VERBOSE,
+)
+
+INLINE_Q_MARKER_PATTERN = re.compile(
+    r"\[\s*(?:Q\s*)?0?([1-9]|1[0-9])\s*([a-zA-Z])\s*\]",
+    re.IGNORECASE,
 )
 
 MARKS_PATTERN = re.compile(
@@ -51,11 +47,12 @@ ANSWER_MARKER_PATTERN = re.compile(
     r"(?i)\b(?:model\s+answer|answer\s+key|suggested\s+answer|model\s+key|answer|ans)\b\s*[:\-]?\s*"
 )
 
-NAME_PATTERN = re.compile(r'(?i)(?:student\s+name|name)[:\s]+([^\n\r\t]+)')
-USN_PATTERN = re.compile(r'(?i)(?:usn|roll\s*(?:no|number)?|reg\s*(?:no|number)?|id)[:\s]+([a-zA-Z0-9_-]+)')
-SUBJECT_PATTERN = re.compile(r'(?i)(?:subject|course|paper)[:\s]+([^\n\r\t]+)')
+NAME_PATTERN = re.compile(r"(?i)(?:student\s+name|name)[:\s]+([^\n\r\t]+)")
+USN_PATTERN = re.compile(r"(?i)(?:usn|roll\s*(?:no|number)?|reg\s*(?:no|number)?|id)[:\s]+([a-zA-Z0-9_-]+)")
+SUBJECT_PATTERN = re.compile(r"(?i)(?:subject|course|paper)[:\s]+([^\n\r\t]+)")
 
 ROMAN_VALUES = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+VALID_QNUM_RE = re.compile(r"^[1-9][0-9]?[a-z]$")
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -114,56 +111,66 @@ def int_to_roman(value: int) -> str:
     return "".join(result)
 
 
-def extract_q_num(header: str) -> str | None:
-    raw = _clean_ocr_line(header)
+def normalize_q_num(raw: str | None) -> str | None:
+    """Canonical form: 1a, 2b, 10a (no leading zeros; letter required)."""
     if not raw:
         return None
 
-    raw = re.sub(r"^[\[\(]+|[\]\)]+$", "", raw).strip()
-    raw = re.sub(r"(?i)^(?:q(?:uestion)?|ques|qn|qns|que|answer|ans)\s*[-.:]?\s*", "", raw)
-    raw = raw.strip()
-    raw = re.sub(r"[\]\[]", "", raw)
-    raw = raw.replace(" ", "")
-    raw = raw.replace(".", "")
-    raw = re.sub(r"(?<=\d)[\)\]]+$", "", raw)
-    raw = re.sub(r"[()]+", "", raw)
-    raw = raw.strip("-: ")
-    raw = raw.lower()
+    cleaned = _clean_ocr_line(raw)
+    cleaned = re.sub(r"^[\[\(]+|[\]\)]+$", "", cleaned).strip()
+    cleaned = re.sub(r"(?i)^(?:q(?:uestion)?|ques|qn|answer|ans)\s*[-.:]?\s*", "", cleaned)
+    cleaned = cleaned.strip()
 
-    match = re.match(r"^([a-z0-9]+)$", raw)
-    if match:
-        return match.group(1)
+    patterns = [
+        r"^0?([1-9]|1[0-9])\s*[\(\.]?\s*([a-zA-Z])\s*[\)\.]?$",
+        r"^0?([1-9]|1[0-9])([a-zA-Z])$",
+    ]
+
+    for pattern in patterns:
+        match = re.match(pattern, cleaned.replace(" ", ""), re.IGNORECASE)
+        if not match:
+            match = re.match(pattern, cleaned, re.IGNORECASE)
+        if match:
+            num = int(match.group(1))
+            letter = match.group(2).lower()
+            if 1 <= num <= 20 and len(letter) == 1 and letter.isalpha():
+                return f"{num}{letter}"
+
     return None
 
 
+def extract_q_num(header: str) -> str | None:
+    return normalize_q_num(header)
+
+
 def question_number_aliases(q_num: str | None) -> set[str]:
-    if not q_num:
+    canonical = normalize_q_num(q_num)
+    if not canonical:
         return set()
 
-    q_num = q_num.lower().strip()
-    aliases = {q_num}
-    condensed = re.sub(r"[^a-z0-9]", "", q_num)
-    if condensed:
-        aliases.add(condensed)
+    aliases = {canonical}
+    match = re.fullmatch(r"^(\d+)([a-z])$", canonical)
+    if not match:
+        return aliases
 
-    numeric_prefix = re.match(r"^(\d+)([a-z]+)?$", condensed)
-    roman_prefix = re.match(r"^([ivxlcdm]+)([a-z]+)?$", condensed)
+    number = int(match.group(1))
+    suffix = match.group(2)
+    aliases.update(
+        {
+            f"{number}{suffix}",
+            f"0{number}{suffix}" if number < 10 else f"{number}{suffix}",
+            f"q{number}{suffix}",
+            f"question{number}{suffix}",
+            f"{number}({suffix})",
+            f"{number}.{suffix}",
+            f"{number} {suffix}",
+            f"[q{number}{suffix}]",
+        }
+    )
+    if 0 < number <= 3999:
+        aliases.add(f"{int_to_roman(number)}{suffix}")
 
-    if numeric_prefix:
-        number = int(numeric_prefix.group(1))
-        suffix = numeric_prefix.group(2) or ""
-        aliases.add(f"{number}{suffix}")
-        if 0 < number <= 3999:
-            aliases.add(f"{int_to_roman(number)}{suffix}")
-    elif roman_prefix:
-        roman = roman_prefix.group(1)
-        suffix = roman_prefix.group(2) or ""
-        number = roman_to_int(roman)
-        aliases.add(f"{roman}{suffix}")
-        if number is not None:
-            aliases.add(f"{number}{suffix}")
-
-    return {alias for alias in aliases if alias}
+    return {alias.lower().replace(" ", "") for alias in aliases if alias}
 
 
 def extract_max_marks(text: str) -> float | None:
@@ -203,7 +210,7 @@ def parse_metadata(text: str, default_name: str = "", default_usn: str = "", def
     if name:
         for keyword in ["usn", "subject", "roll", "reg", "class", "date"]:
             if keyword in name.lower():
-                name = re.split(r'(?i)\b(?:usn|subject|roll|reg|class|date)\b', name)[0].strip()
+                name = re.split(r"(?i)\b(?:usn|subject|roll|reg|class|date)\b", name)[0].strip()
                 break
         name = name.strip(",.- ")
 
@@ -220,7 +227,7 @@ def _collect_question_blocks(text: str) -> list[dict]:
     blocks: list[dict] = []
 
     for index, match in enumerate(matches):
-        raw_header = _clean_ocr_line(match.group(1))
+        raw_header = _clean_ocr_line(match.group("header"))
         q_num = extract_q_num(raw_header)
         if not q_num:
             continue
@@ -247,6 +254,37 @@ def _collect_question_blocks(text: str) -> list[dict]:
     return blocks
 
 
+def _collect_inline_marker_blocks(text: str) -> list[dict]:
+    normalized_text = _normalize_whitespace(text)
+    matches = list(INLINE_Q_MARKER_PATTERN.finditer(normalized_text))
+    blocks: list[dict] = []
+
+    for index, match in enumerate(matches):
+        q_num = normalize_q_num(f"{match.group(1)}{match.group(2)}")
+        if not q_num:
+            continue
+
+        block_start = match.end()
+        block_end = matches[index + 1].start() if index + 1 < len(matches) else len(normalized_text)
+        block_text = normalized_text[block_start:block_end].strip()
+        block_text = re.sub(r"^[\s:;.,\-]+", "", block_text).strip()
+        if not block_text:
+            continue
+
+        blocks.append(
+            {
+                "q_num": q_num,
+                "aliases": question_number_aliases(q_num),
+                "raw_header": match.group(0),
+                "content": block_text,
+                "start": match.start(),
+                "end": block_end,
+            }
+        )
+
+    return blocks
+
+
 def _split_model_block(q_num: str, content: str) -> tuple[str, str]:
     cleaned = clean_marks_text(content)
     if not cleaned:
@@ -254,8 +292,8 @@ def _split_model_block(q_num: str, content: str) -> tuple[str, str]:
 
     marker_match = ANSWER_MARKER_PATTERN.search(cleaned)
     if marker_match:
-        question_text = cleaned[:marker_match.start()].strip()
-        model_answer = cleaned[marker_match.end():].strip()
+        question_text = cleaned[: marker_match.start()].strip()
+        model_answer = cleaned[marker_match.end() :].strip()
         return question_text or f"Question {q_num}", model_answer
 
     if "?" in cleaned:
@@ -273,14 +311,17 @@ def _split_model_block(q_num: str, content: str) -> tuple[str, str]:
     remaining_lines = lines[1:]
     joined_remaining = "\n".join(remaining_lines).strip()
 
-    # Common printed-key format:
-    # 1) Explain XYZ
-    # XYZ is ...
     if joined_remaining and len(first_line) <= 140:
         lower_first = first_line.lower()
         if (
             "?" in first_line
-            or lower_first.startswith(("what", "why", "how", "when", "where", "which", "define", "explain", "describe", "write", "list", "state", "mention", "differentiate", "compare"))
+            or lower_first.startswith(
+                (
+                    "what", "why", "how", "when", "where", "which", "define",
+                    "explain", "describe", "write", "list", "state", "mention",
+                    "differentiate", "compare", "discuss",
+                )
+            )
         ):
             return first_line.strip(), joined_remaining
 
@@ -301,26 +342,101 @@ def _split_model_block(q_num: str, content: str) -> tuple[str, str]:
     return question_text, model_answer
 
 
+def _merge_question_blocks(*sources: list[dict]) -> list[dict]:
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for blocks in sources:
+        for block in blocks:
+            q_num = block["q_num"]
+            if q_num in seen:
+                continue
+            seen.add(q_num)
+            merged.append(block)
+    merged.sort(key=lambda block: block["start"])
+    return merged
+
+
+def _split_subquestion_blocks(blocks: list[dict]) -> list[dict]:
+    """
+    Recursively checks question blocks (e.g. 1a, 2a, 3a...) for embedded subquestions (e.g. b, c...)
+    and splits them into separate blocks (1a & 1b, 2a & 2b, etc.)
+    """
+    result: list[dict] = []
+    for block in blocks:
+        q_num = block["q_num"]
+        match = re.fullmatch(r"^(\d+)([a-z])$", q_num, re.IGNORECASE)
+        if not match:
+            result.append(block)
+            continue
+
+        num = int(match.group(1))
+        sub = match.group(2).lower()
+        next_sub = chr(ord(sub) + 1)  # 'a' -> 'b', 'b' -> 'c'
+
+        content = block["content"]
+        pattern = re.compile(
+            rf"""
+            (?ix)
+            (?:
+                \n\s* (?:(?:q(?:uestion)?|ques|qn)?\s*{num}\s*[\(\.]?\s*{next_sub}\s*[\)\.]? | \({next_sub}\) | {next_sub}[\)\.] | \b{next_sub}\b )
+                | \s+ (?:(?:q(?:uestion)?|ques|qn)?\s*{num}\s*[\(\.]?\s*{next_sub}\s*[\)\.]? | \({next_sub}\) | {next_sub}[\)\.] )
+                | \s+ \b{next_sub}\b \s+ (?=[A-Z][a-z]+)
+            )
+            \s* [:.-]? \s*
+            """,
+            re.VERBOSE,
+        )
+
+        sub_match = pattern.search(content)
+        if sub_match:
+            first_part = content[: sub_match.start()].strip()
+            second_part = content[sub_match.end() :].strip()
+            
+            if first_part and second_part:
+                first_block = dict(block)
+                first_block["content"] = first_part
+                result.append(first_block)
+
+                new_q_num = f"{num}{next_sub}"
+                new_block = {
+                    "q_num": new_q_num,
+                    "aliases": question_number_aliases(new_q_num),
+                    "raw_header": f"{num}{next_sub}",
+                    "content": second_part,
+                    "start": block["start"] + sub_match.start(),
+                    "end": block["end"],
+                }
+                result.extend(_split_subquestion_blocks([new_block]))
+                continue
+
+        result.append(block)
+
+    return result
+
+
 def parse_model_questions(text: str) -> list[dict]:
-    blocks = _collect_question_blocks(text)
+    blocks = _merge_question_blocks(
+        _collect_question_blocks(text),
+        _collect_inline_marker_blocks(text),
+    )
+    blocks = _split_subquestion_blocks(blocks)
     if not blocks:
         return []
 
     questions: list[dict] = []
-    seen_aliases: set[str] = set()
+    seen_q_nums: set[str] = set()
     for block in blocks:
-        aliases = block["aliases"]
-        if aliases & seen_aliases:
+        q_num = block["q_num"]
+        if q_num in seen_q_nums:
             continue
 
-        q_num = block["q_num"]
         max_marks = extract_max_marks(f"{block['raw_header']} {block['content']}")
         question_text, model_answer = _split_model_block(q_num, block["content"])
 
         if not model_answer.strip():
             continue
 
-        seen_aliases.update(aliases)
+        seen_q_nums.add(q_num)
         questions.append(
             {
                 "q_num": q_num,
@@ -330,26 +446,43 @@ def parse_model_questions(text: str) -> list[dict]:
             }
         )
 
+    questions.sort(
+        key=lambda q: (
+            int(m.group(1)),
+            m.group(2),
+        )
+        if (m := re.fullmatch(r"^(\d+)([a-z])$", q["q_num"]))
+        else (999, q["q_num"])
+    )
     return questions
 
 
 def parse_student_answers(text: str, valid_q_nums: set[str] | None = None) -> dict[str, str]:
-    blocks = _collect_question_blocks(text)
+    blocks = _merge_question_blocks(
+        _collect_question_blocks(text),
+        _collect_inline_marker_blocks(text),
+    )
+    blocks = _split_subquestion_blocks(blocks)
     if not blocks:
         return {}
 
     valid_alias_map: dict[str, str] = {}
     if valid_q_nums is not None:
         for model_q_num in valid_q_nums:
-            for alias in question_number_aliases(model_q_num):
-                valid_alias_map[alias] = model_q_num
+            canonical = normalize_q_num(model_q_num) or model_q_num
+            for alias in question_number_aliases(canonical):
+                valid_alias_map[alias.lower().replace(" ", "")] = canonical
 
     answers: dict[str, str] = {}
     for block in blocks:
         canonical_q_num = block["q_num"]
         if valid_alias_map:
             matched_model_q_num = next(
-                (valid_alias_map[alias] for alias in block["aliases"] if alias in valid_alias_map),
+                (
+                    valid_alias_map[alias.lower().replace(" ", "")]
+                    for alias in block["aliases"]
+                    if alias.lower().replace(" ", "") in valid_alias_map
+                ),
                 None,
             )
             if not matched_model_q_num:
@@ -357,7 +490,7 @@ def parse_student_answers(text: str, valid_q_nums: set[str] | None = None) -> di
             canonical_q_num = matched_model_q_num
 
         answer_text = block["content"].strip()
-        answer_text = re.sub(r'(?i)^\s*(?:answer|ans)\s*[:\-]?\s*', "", answer_text).strip()
+        answer_text = re.sub(r"(?i)^\s*(?:answer|ans)\s*[:\-]?\s*", "", answer_text).strip()
         answer_text = re.sub(r"\n{3,}", "\n\n", answer_text)
 
         if not answer_text:

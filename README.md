@@ -67,8 +67,29 @@ Open: <http://127.0.0.1:8001>
 
 - This is meaning-based scoring using sentence embeddings.
 - If Google Vision credentials are not set, the app automatically falls back to Tesseract.
-## To run
+## Quick Run
+
+### Option 1: Double click or run `run.bat` / `run.ps1`
 ```bash
- cd "c:\Users\SAHANA\OneDrive\Desktop\Major1\Major"
->> .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8001
+run.bat
+```
+
+### Option 2: Run directly via Python / Uvicorn
+```bash
+python -m uvicorn app.main:app --reload --port 8001
+```
+
+Open in browser: <http://127.0.0.1:8001>
+
+```bash
+The server is up and running.
+
+Port 8001 is listening, and startup finished successfully after the model loaded. You can open the app at http://127.0.0.1:8001.
+
+To run it yourself next time:
+
+```powershell
+cd C:\Users\nihak\OneDrive\Desktop\Answer_Evaluation\automated-answer-script-evaluation
+& C:\Users\nihak\OneDrive\Desktop\Answer_Evaluation\.venv\Scripts\Activate.ps1
+python -m uvicorn app.main:app --reload --port 8001
 ```

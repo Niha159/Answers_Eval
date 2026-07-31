@@ -121,19 +121,23 @@ def generate_individual_student_excel(
     start_row = 13
     ws.cell(row=start_row - 1, column=1, value="Question-wise Evaluation").font = font_section
     
-    q_headers = ["Question No.", "Maximum Marks", "Marks Awarded", "Percentage", "Remarks"]
+    q_headers = ["Question No.", "OR Pair", "OR Choice Status", "Maximum Marks", "Marks Awarded", "Percentage", "Remarks"]
     for col_idx, text in enumerate(q_headers, 1):
         cell = ws.cell(row=start_row, column=col_idx, value=text)
         cell.font = font_header
         cell.fill = fill_header
-        cell.alignment = align_center if col_idx < 5 else align_left
+        cell.alignment = align_center if col_idx <= 3 else (align_right if col_idx in [4, 5, 6] else align_left)
         cell.border = border_cell
     ws.row_dimensions[start_row].height = 20
 
     current_row = start_row + 1
     for idx, q in enumerate(questions_eval):
+        or_status = q.get("or_status", "Included in Total")
+        pair_label = q.get("pair_label", "-")
         row_vals = [
             q["q_num"],
+            pair_label,
+            or_status,
             q["max_marks"],
             q["marks_awarded"],
             f"{q['percentage']:.1f}%" if isinstance(q['percentage'], (int, float)) else q['percentage'],
@@ -149,29 +153,33 @@ def generate_individual_student_excel(
             # Alignments
             if col_idx == 1:
                 cell.alignment = align_center
-            elif col_idx in [2, 3, 4]:
+            elif col_idx in [2, 3]:
+                cell.alignment = align_center
+            elif col_idx in [4, 5, 6]:
                 cell.alignment = align_right
             else:
                 cell.alignment = align_left
         ws.row_dimensions[current_row].height = 18
         current_row += 1
 
-    # Total Row in Question table
+    # Total Row in Question table (summing selected OR questions)
     total_row_vals = [
-        "Total",
-        f"=SUM(B{start_row+1}:B{current_row-1})",
-        f"=SUM(C{start_row+1}:C{current_row-1})",
-        f"=IF(B{current_row}>0, ROUND((C{current_row}/B{current_row})*100, 1) & \"%%\", \"0%%\")",
-        ""
+        "Total Marks",
+        "-",
+        "Selected OR Choice",
+        max_marks,
+        marks_awarded,
+        f"{percentage:.1f}%",
+        f"Performance: {performance}"
     ]
     for col_idx, val in enumerate(total_row_vals, 1):
         cell = ws.cell(row=current_row, column=col_idx, value=val)
         cell.font = font_bold
         cell.border = border_total
         cell.fill = fill_summary
-        if col_idx == 1:
+        if col_idx in [1, 2, 3]:
             cell.alignment = align_center
-        elif col_idx in [2, 3, 4]:
+        elif col_idx in [4, 5, 6]:
             cell.alignment = align_right
         else:
             cell.alignment = align_left

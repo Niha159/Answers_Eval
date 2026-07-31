@@ -23,6 +23,9 @@ SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".pdf"}
 OCR_PROVIDER = os.getenv("OCR_PROVIDER", "google").strip().lower()
 GOOGLE_OCR_TIMEOUT_SECONDS = float(os.getenv("GOOGLE_OCR_TIMEOUT_SECONDS", "8"))
 PDF_RENDER_SCALE = float(os.getenv("PDF_RENDER_SCALE", "2.0"))
+GEMINI_OCR_MAX_DIMENSION = int(os.getenv("GEMINI_OCR_MAX_DIMENSION", "1600"))
+GEMINI_OCR_TIMEOUT_SECONDS = float(os.getenv("GEMINI_OCR_TIMEOUT_SECONDS", "90"))
+GEMINI_PDF_MAX_BYTES = int(os.getenv("GEMINI_PDF_MAX_BYTES", "1500000"))
 
 
 def _configure_tesseract_binary() -> None:
@@ -46,30 +49,50 @@ def _validate_extension(filename: str) -> str:
     return ext
 
 
+def _compress_image_for_gemini(content: bytes) -> tuple[bytes, str]:
+    try:
+        image = ImageOps.exif_transpose(Image.open(io.BytesIO(content))).convert("RGB")
+        if max(image.size) > GEMINI_OCR_MAX_DIMENSION:
+            image.thumbnail(
+                (GEMINI_OCR_MAX_DIMENSION, GEMINI_OCR_MAX_DIMENSION),
+                Image.Resampling.LANCZOS,
+            )
+        buf = io.BytesIO()
+        image.save(buf, format="JPEG", quality=85, optimize=True)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        mime_type = "image/jpeg"
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime_type = "image/png"
+        return content, mime_type
+
+
+def _prepare_gemini_payload(content: bytes) -> tuple[bytes, str]:
+    if content.startswith(b"%PDF"):
+        if len(content) > GEMINI_PDF_MAX_BYTES:
+            return b"", ""
+        return content, "application/pdf"
+    return _compress_image_for_gemini(content)
+
+
 def _extract_text_with_gemini(content: bytes) -> str:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         return ""
-    
-    model = os.getenv("GEMINI_MODEL", "gemini-1.5-flash").strip()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    headers = {"Content-Type": "application/json"}
-    
-    base64_data = base64.b64encode(content).decode("utf-8")
-    
-    # Detect MIME type based on byte signatures
-    mime_type = "image/jpeg"
-    if content.startswith(b"\x89PNG\r\n\x1a\n"):
-        mime_type = "image/png"
-    elif content.startswith(b"GIF8"):
-        mime_type = "image/gif"
-    elif content.startswith(b"%PDF"):
-        mime_type = "application/pdf"
+
+    prepared_content, mime_type = _prepare_gemini_payload(content)
+    if not prepared_content:
+        return ""
+
+    preferred_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+    models_to_try = list(dict.fromkeys([preferred_model, "gemini-3.1-flash-lite"]))
+
+    base64_data = base64.b64encode(prepared_content).decode("utf-8")
     
     prompt = (
         "You are an expert OCR system. Transcribe the text from this student answer sheet image. "
-        "Format each answer by starting it with '[Q1]', '[Q2]', '[Q3]', etc. based on the question number. "
-        "For example, if the answer is for question 1, start the line with '[Q1]'. "
+        "Format each answer using exam sub-question IDs like [Q1a], [Q1b], [Q2a], [Q2b], ... [Q10a], [Q10b]. "
+        "For example, an answer for question 1 part (a) must start with '[Q1a]'. "
         "Keep all text, question numbers, and answers intact. "
         "Output ONLY the formatted transcribed text. Do not add any introduction, greeting, markdown formatting wrapper, or conversational filler."
     )
@@ -90,20 +113,40 @@ def _extract_text_with_gemini(content: bytes) -> str:
         ]
     }
     
-    try:
-        response = requests.post(url, headers=headers, json=payload, timeout=20)
-        response.raise_for_status()
-        res_json = response.json()
-        
-        candidates = res_json.get("candidates", [])
-        if candidates:
-            parts = candidates[0].get("content", {}).get("parts", [])
-            if parts:
-                return parts[0].get("text", "")
-        return ""
-    except Exception as e:
-        print(f"Gemini OCR error: {e}")
-        return ""
+    headers = {"Content-Type": "application/json"}
+
+    for model in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        try:
+            print(f"[OCR] Trying Gemini model {model} ({len(prepared_content) // 1024} KB)...")
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=(15, GEMINI_OCR_TIMEOUT_SECONDS),
+            )
+            if response.status_code != 200:
+                print(f"Gemini API model {model} returned HTTP {response.status_code}: {response.text[:150]}")
+                if response.status_code in {404, 429}:
+                    continue
+                break
+            res_json = response.json()
+            candidates = res_json.get("candidates", [])
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts", [])
+                if parts:
+                    extracted = parts[0].get("text", "")
+                    if extracted.strip():
+                        print(f"[OCR] Gemini model {model} succeeded.")
+                        return extracted
+        except (requests.Timeout, TimeoutError, requests.exceptions.ConnectionError) as e:
+            print(f"Gemini OCR timeout/network error with model {model}: {e}")
+            break
+        except Exception as e:
+            print(f"Gemini OCR error with model {model}: {e}")
+            continue
+
+    return ""
 
 
 async def extract_text_from_upload(file: UploadFile) -> str:
@@ -256,10 +299,14 @@ def _run_ocr_variants(images: list[Image.Image], fast_mode: bool = False) -> str
     candidates: list[str] = []
     for img in images:
         for config in configs:
-            text = pytesseract.image_to_string(img, config=config)
-            cleaned = " ".join(text.split())
-            if cleaned:
-                candidates.append(text)
+            try:
+                text = pytesseract.image_to_string(img, config=config)
+                cleaned = " ".join(text.split())
+                if cleaned:
+                    candidates.append(text)
+            except Exception as e:
+                print(f"Tesseract OCR notice (binary not installed or failed): {e}")
+                return ""
 
     if not candidates:
         return ""
@@ -269,6 +316,29 @@ def _run_ocr_variants(images: list[Image.Image], fast_mode: bool = False) -> str
 
 
 def _extract_text_from_pdf_bytes(content: bytes) -> str:
+    # 1. Try direct text extraction with PyMuPDF first (for digital PDFs)
+    try:
+        doc = fitz.open(stream=content, filetype="pdf")
+        direct_text_blocks = []
+        for page in doc:
+            t = page.get_text()
+            if t.strip():
+                direct_text_blocks.append(t)
+        doc.close()
+        direct_full_text = "\n".join(direct_text_blocks).strip()
+        if len(direct_full_text) > 30:
+            return direct_full_text
+    except Exception:
+        pass
+
+    # 2. Try Gemini OCR for PDF if key is set
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if gemini_key:
+        gemini_text = _extract_text_with_gemini(content)
+        if gemini_text.strip():
+            return gemini_text
+
+    # 3. Render pages and run image OCR
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
         tmp.write(content)
         tmp_path = tmp.name

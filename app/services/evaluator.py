@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 import tempfile
 import zipfile
@@ -101,6 +102,68 @@ def determine_remark(score_ratio: float) -> str:
     return "Incorrect answer"
 
 
+def parse_main_q_info(q_num_str: str) -> tuple[int | None, str]:
+    """
+    Extract main question number and subquestion letter.
+    Supports formats like '1a', '1(a)', '1.a', '1 (a)', '2b', '2(b)', '10(a)'
+    """
+    cleaned = str(q_num_str).strip().lower()
+    if cleaned.startswith("q"):
+        cleaned = cleaned[1:].strip()
+    match = re.match(r"^(\d+)\s*[\(\.\-_]?\s*([a-z])?\s*[\)]?$", cleaned)
+    if match:
+        main_num = int(match.group(1))
+        sub = match.group(2) or ""
+        return main_num, sub
+    return None, ""
+
+
+def get_or_pair_info(q_num_str: str) -> tuple[int, str, str]:
+    """
+    Returns (pair_id, pair_label, option_label).
+    Pairs:
+    1(a),1(b) OR 2(a),2(b) -> Pair 1
+    3(a),3(b) OR 4(a),4(b) -> Pair 2
+    5(a),5(b) OR 6(a),6(b) -> Pair 3
+    7(a),7(b) OR 8(a),8(b) -> Pair 4
+    9(a),9(b) OR 10(a),10(b) -> Pair 5
+    """
+    main_num, _ = parse_main_q_info(q_num_str)
+    if main_num is not None:
+        pair_id = (main_num + 1) // 2
+        option_label = "A" if (main_num % 2 != 0) else "B"
+        q_a_num = (pair_id * 2) - 1
+        q_b_num = pair_id * 2
+        pair_label = f"Pair {pair_id} ({q_a_num}(a)/{q_a_num}(b) OR {q_b_num}(a)/{q_b_num}(b))"
+        return pair_id, pair_label, option_label
+
+    return 0, "Other Questions", "A"
+
+
+def calculate_or_paper_max_marks(model_questions: list[dict], full_marks: float) -> float:
+    """
+    Calculates total paper max marks by considering OR choices across active question pairs.
+    """
+    pairs: dict[int, dict[str, float]] = {}
+    for q in model_questions:
+        pair_id, _, option_label = get_or_pair_info(q["q_num"])
+        q_max = q["max_marks"] or 0.0
+        if pair_id not in pairs:
+            pairs[pair_id] = {"A": 0.0, "B": 0.0}
+        pairs[pair_id][option_label] += q_max
+
+    total_max = 0.0
+    for pid, opts in pairs.items():
+        if opts["B"] > 0:
+            total_max += max(opts["A"], opts["B"])
+        else:
+            total_max += opts["A"]
+
+    if total_max <= 0:
+        return full_marks
+    return round(total_max, 2)
+
+
 def evaluate_answers_from_paths(
     model_path: str,
     student_paths: list[str],
@@ -110,6 +173,7 @@ def evaluate_answers_from_paths(
     wizard_id: str = "default_run"
 ) -> list[dict]:
     # 1. Read and parse model answer
+    print("[EVAL] Reading model answer (OCR if needed)...")
     model_bytes = Path(model_path).read_bytes()
     model_raw = extract_text_from_bytes(Path(model_path).name, model_bytes)
     
@@ -144,10 +208,8 @@ def evaluate_answers_from_paths(
         for q in unmarked_qs:
             q["max_marks"] = allocated
             
-    # Re-calculate final max marks for the paper
-    calculated_total_max_marks = sum(q["max_marks"] for q in model_questions)
-    if calculated_total_max_marks <= 0:
-        calculated_total_max_marks = full_marks
+    # Re-calculate final max marks for the paper using OR choice rules
+    calculated_total_max_marks = calculate_or_paper_max_marks(model_questions, full_marks)
 
     # Prepare run directory
     run_dir = RUNS_DIR / wizard_id
@@ -156,7 +218,17 @@ def evaluate_answers_from_paths(
     results: list[dict] = []
     class_summary_records = []
 
+    total_students = len(student_paths)
     for idx, student_path in enumerate(student_paths):
+        student_name_hint = (
+            student_names[idx]
+            if student_names and idx < len(student_names)
+            else Path(student_path).stem
+        )
+        print(
+            f"[EVAL] Processing student {idx + 1}/{total_students}: {student_name_hint} "
+            f"(OCR + scoring; allow 1-3 min per file)..."
+        )
         student_bytes = Path(student_path).read_bytes()
         student_raw = extract_text_from_bytes(Path(student_path).name, student_bytes)
         
@@ -189,11 +261,11 @@ def evaluate_answers_from_paths(
         needs_manual_review = ocr_quality < 0.20
 
         questions_eval = []
-        total_awarded = 0.0
 
         for q in model_questions:
             q_num = q["q_num"]
             q_max = q["max_marks"]
+            pair_id, pair_label, option_label = get_or_pair_info(q_num)
             student_ans = student_answers.get(q_num, "").strip()
             
             if not student_ans or needs_manual_review:
@@ -227,9 +299,16 @@ def evaluate_answers_from_paths(
             print(f"[DEBUG] Awarded Marks: {awarded}")
             print("----------------------------------------")
             
-            total_awarded += awarded
+            main_num, sub_letter = parse_main_q_info(q_num)
+            formatted_q_num = f"Q{main_num}({sub_letter})" if (main_num and sub_letter) else f"Q{q_num}"
             questions_eval.append({
-                "q_num": f"Q{q_num}",
+                "q_num": formatted_q_num,
+                "raw_q_num": q_num,
+                "pair_id": pair_id,
+                "pair_label": pair_label,
+                "option_label": option_label,
+                "is_selected_for_total": True,
+                "or_status": "Included in Total",
                 "question_text": q["question_text"],
                 "model_answer": q["model_answer"],
                 "student_answer": student_ans,
@@ -241,7 +320,48 @@ def evaluate_answers_from_paths(
                 "scores": scores
             })
 
-        total_awarded = round(total_awarded, 2)
+        # Apply Best-of OR Pair selection for student total marks
+        pair_groups: dict[int, list[dict]] = {}
+        for q in questions_eval:
+            pid = q["pair_id"]
+            if pid not in pair_groups:
+                pair_groups[pid] = []
+            pair_groups[pid].append(q)
+
+        for pid, q_list in pair_groups.items():
+            opt_a = [q for q in q_list if q["option_label"] == "A"]
+            opt_b = [q for q in q_list if q["option_label"] == "B"]
+            
+            score_a = sum(q["marks_awarded"] for q in opt_a)
+            score_b = sum(q["marks_awarded"] for q in opt_b)
+
+            if opt_b:
+                if score_b > score_a:
+                    selected_opt = "B"
+                else:
+                    selected_opt = "A"
+
+                for q in opt_a:
+                    if selected_opt == "A":
+                        q["is_selected_for_total"] = True
+                        q["or_status"] = "Included in Total"
+                    else:
+                        q["is_selected_for_total"] = False
+                        q["or_status"] = "Excluded (Lower OR Score)"
+
+                for q in opt_b:
+                    if selected_opt == "B":
+                        q["is_selected_for_total"] = True
+                        q["or_status"] = "Included in Total"
+                    else:
+                        q["is_selected_for_total"] = False
+                        q["or_status"] = "Excluded (Lower OR Score)"
+            else:
+                for q in opt_a:
+                    q["is_selected_for_total"] = True
+                    q["or_status"] = "Included in Total"
+
+        total_awarded = round(sum(q["marks_awarded"] for q in questions_eval if q["is_selected_for_total"]), 2)
         overall_pct = (total_awarded / calculated_total_max_marks) * 100 if calculated_total_max_marks > 0 else 0.0
         overall_pct = round(overall_pct, 2)
         performance = determine_performance(overall_pct)

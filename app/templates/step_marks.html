@@ -28,7 +28,12 @@
       </div>
     </div>
 
-    <form action="/wizard/evaluate" method="post" class="form">
+    <div class="alert alert-info" style="margin-bottom: 1rem;">
+      Evaluation reads each answer sheet with OCR, then scores every question. This usually takes
+      <strong>1–3 minutes per student</strong>. Please keep this tab open until results appear.
+    </div>
+
+    <form action="/wizard/evaluate" method="post" class="form" id="evaluate-form">
       <label class="field">
         <span class="field-label">Full Marks</span>
         <input class="input" type="number" name="full_marks" value="{{ state.full_marks or 10 }}" min="1" step="0.5" required />
@@ -36,9 +41,29 @@
 
       <div class="actions">
         <a class="btn btn-ghost" href="/wizard/students">Back</a>
-        <button class="btn btn-primary" type="submit">Evaluate answers</button>
+        <button class="btn btn-primary" type="submit" id="evaluate-btn">Evaluate answers</button>
       </div>
     </form>
   </section>
+
+  <div id="eval-loading" class="eval-loading" hidden>
+    <div class="eval-loading-card">
+      <div class="eval-spinner"></div>
+      <h2>Evaluating answer sheets…</h2>
+      <p>OCR and scoring are running. This can take 1–3 minutes per student.</p>
+      <p class="muted">Do not close or refresh this tab.</p>
+    </div>
+  </div>
+
+  <script>
+    document.getElementById("evaluate-form")?.addEventListener("submit", function () {
+      document.getElementById("eval-loading").hidden = false;
+      const btn = document.getElementById("evaluate-btn");
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Evaluating…";
+      }
+    });
+  </script>
 {% endblock %}
 
