@@ -1,5 +1,5 @@
-from __future__ import annotations
-
+import asyncio
+import json
 import os
 import re
 from pathlib import Path
@@ -7,9 +7,14 @@ import tempfile
 import zipfile
 from fastapi import UploadFile
 
-from app.services.ocr_service import extract_text_from_bytes, extract_text_from_upload
+from app.services.db_service import create_evaluation_job, update_evaluation_job
+from app.services.ocr_service import (
+    extract_text_from_bytes,
+    extract_text_from_paths_parallel,
+    extract_text_from_upload,
+)
 from app.services.scoring import calculate_marks
-from app.services.semantic_service import get_hybrid_similarity
+from app.services.semantic_service import get_batch_hybrid_similarities, get_hybrid_similarity
 from app.services.text_correction import correct_english_text
 from app.services.text_utils import STOPWORDS, clean_text
 
@@ -27,6 +32,12 @@ from app.services.excel_service import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUNS_DIR = PROJECT_ROOT / "dashboard_data" / "runs"
 RUNS_DIR.mkdir(parents=True, exist_ok=True)
+DEBUG_EVAL = os.getenv("DEBUG_EVAL", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _debug(message: str) -> None:
+    if DEBUG_EVAL:
+        print(message)
 
 
 def _estimate_ocr_quality(raw_text: str, cleaned_text: str) -> float:
@@ -102,6 +113,70 @@ def determine_remark(score_ratio: float) -> str:
     return "Incorrect answer"
 
 
+def generate_question_feedback(
+    question_text: str,
+    model_answer: str,
+    student_answer: str,
+    expected_concepts: list[str],
+    keywords: list[str],
+    awarded: float,
+    max_marks: float,
+    similarity: float,
+    ocr_quality: float,
+) -> dict:
+    ratio = awarded / max_marks if max_marks > 0 else 0.0
+    
+    if not student_answer.strip():
+        return {
+            "reason": "No student answer detected for this question.",
+            "strengths": [],
+            "weaknesses": ["Answer is completely blank or unreadable."],
+            "missing_concepts": expected_concepts[:3] if expected_concepts else ["Full answer explanation missing."],
+            "confidence_score": 1.0,
+        }
+
+    student_lower = student_answer.lower()
+    matched_kw = [kw for kw in keywords if kw.lower() in student_lower]
+    missing_kw = [kw for kw in keywords if kw.lower() not in student_lower]
+    
+    strengths = []
+    weaknesses = []
+    
+    if ratio >= 0.85:
+        strengths.append("Demonstrates comprehensive understanding of core concepts.")
+        if matched_kw:
+            strengths.append(f"Correctly used key terminology: {', '.join(matched_kw[:4])}.")
+        reason = f"Excellent answer. Captures essential concepts with high semantic alignment ({similarity:.0%})."
+    elif ratio >= 0.60:
+        strengths.append("Understands main idea and provides partially correct explanation.")
+        if matched_kw:
+            strengths.append(f"Included key terms: {', '.join(matched_kw[:3])}.")
+        if missing_kw:
+            weaknesses.append(f"Missing key concepts/terms: {', '.join(missing_kw[:3])}.")
+        reason = f"Good answer. Covers primary points but omits some details ({similarity:.0%} similarity)."
+    elif ratio >= 0.30:
+        if matched_kw:
+            strengths.append(f"Identified basic term(s): {', '.join(matched_kw[:2])}.")
+        weaknesses.append("Incomplete answer; lacks key technical depth and required reasoning.")
+        reason = f"Partial credit awarded. Answer touches upon topic but lacks detailed conceptual accuracy."
+    else:
+        weaknesses.append("Significant conceptual gaps or incorrect reasoning.")
+        if missing_kw:
+            weaknesses.append(f"Failed to mention required concepts: {', '.join(missing_kw[:3])}.")
+        reason = f"Incorrect or minimal response. Does not adequately match model answer key."
+
+    missing_concepts = missing_kw[:4] if missing_kw else []
+    confidence = max(0.5, min(0.99, (0.7 * ocr_quality) + (0.3 * similarity)))
+
+    return {
+        "reason": reason,
+        "strengths": strengths,
+        "weaknesses": weaknesses,
+        "missing_concepts": missing_concepts,
+        "confidence_score": round(confidence, 2),
+    }
+
+
 def parse_main_q_info(q_num_str: str) -> tuple[int | None, str]:
     """
     Extract main question number and subquestion letter.
@@ -172,10 +247,16 @@ def evaluate_answers_from_paths(
     student_names: list[str] | None = None,
     wizard_id: str = "default_run"
 ) -> list[dict]:
-    # 1. Read and parse model answer
-    print("[EVAL] Reading model answer (OCR if needed)...")
-    model_bytes = Path(model_path).read_bytes()
-    model_raw = extract_text_from_bytes(Path(model_path).name, model_bytes)
+    # 1. OCR model + all student files in parallel
+    print("[EVAL] Reading answer sheets (OCR)...")
+    ocr_jobs: list[tuple[str, bytes]] = [
+        (Path(model_path).name, Path(model_path).read_bytes())
+    ]
+    for student_path in student_paths:
+        ocr_jobs.append((Path(student_path).name, Path(student_path).read_bytes()))
+
+    ocr_text_by_name = extract_text_from_paths_parallel(ocr_jobs)
+    model_raw = ocr_text_by_name.get(Path(model_path).name, "")
     
     # Extract subject from model header if available
     model_meta = parse_metadata(model_raw, default_subject="Social Science")
@@ -191,13 +272,14 @@ def evaluate_answers_from_paths(
             "max_marks": full_marks
         }]
 
-    print("[DEBUG] Parsed model questions:")
+    print(f"[EVAL] Parsed {len(model_questions)} model question(s).")
+    _debug("[DEBUG] Parsed model questions:")
     for question in model_questions:
-        print(
+        _debug(
             f"[DEBUG] Model Q{question['q_num']} | Max Marks: {question['max_marks']} | "
             f"Question: {question['question_text']} | Model Answer: {question['model_answer']}"
         )
-    print("----------------------------------------")
+    _debug("----------------------------------------")
 
     # 2. Distribute max marks if some are missing
     total_specified = sum(q["max_marks"] for q in model_questions if q["max_marks"] is not None)
@@ -215,6 +297,10 @@ def evaluate_answers_from_paths(
     run_dir = RUNS_DIR / wizard_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    # Pre-clean model answers once for fast similarity calculations
+    for q in model_questions:
+        q["clean_model_answer"] = clean_text(correct_english_text(q["model_answer"]), remove_stopwords=False)
+
     results: list[dict] = []
     class_summary_records = []
 
@@ -226,11 +312,16 @@ def evaluate_answers_from_paths(
             else Path(student_path).stem
         )
         print(
-            f"[EVAL] Processing student {idx + 1}/{total_students}: {student_name_hint} "
-            f"(OCR + scoring; allow 1-3 min per file)..."
+            f"[EVAL] Scoring student {idx + 1}/{total_students}: {student_name_hint}..."
         )
-        student_bytes = Path(student_path).read_bytes()
-        student_raw = extract_text_from_bytes(Path(student_path).name, student_bytes)
+        update_evaluation_job(
+            wizard_id,
+            current=idx + 1,
+            total=total_students,
+            current_student=student_name_hint,
+            status="running",
+        )
+        student_raw = ocr_text_by_name.get(Path(student_path).name, "")
         
         # Parse student name, USN, and Subject
         provided_usn = student_usns[idx] if student_usns and idx < len(student_usns) else ""
@@ -248,17 +339,37 @@ def evaluate_answers_from_paths(
         valid_q_nums = {q["q_num"] for q in model_questions}
         student_answers = parse_student_answers(student_raw, valid_q_nums)
 
-        print(f"[DEBUG] Parsed student answers for: {student_meta['student_name']}")
+        _debug(f"[DEBUG] Parsed student answers for: {student_meta['student_name']}")
         for parsed_q_num, parsed_answer in student_answers.items():
-            print(f"[DEBUG] Student Q{parsed_q_num}: {parsed_answer}")
+            _debug(f"[DEBUG] Student Q{parsed_q_num}: {parsed_answer}")
         if not student_answers:
-            print("[DEBUG] No student answers were matched to model question numbers.")
-        print("----------------------------------------")
+            _debug("[DEBUG] No student answers were matched to model question numbers.")
+        _debug("----------------------------------------")
         
         # Run OCR quality on the whole student document
         student_clean_full = clean_text(correct_english_text(student_raw), remove_stopwords=False)
         ocr_quality = _estimate_ocr_quality(student_raw, student_clean_full)
         needs_manual_review = ocr_quality < 0.20
+
+        cleaned_student_answers: dict[str, str] = {}
+        for q_num, student_ans in student_answers.items():
+            if student_ans.strip():
+                cleaned_student_answers[q_num] = clean_text(
+                    correct_english_text(student_ans), remove_stopwords=False
+                )
+
+        similarity_pairs: list[tuple[str, str]] = []
+        similarity_index: dict[str, int] = {}
+        for q in model_questions:
+            q_num = q["q_num"]
+            student_ans = student_answers.get(q_num, "").strip()
+            if student_ans and not needs_manual_review:
+                similarity_index[q_num] = len(similarity_pairs)
+                similarity_pairs.append(
+                    (cleaned_student_answers.get(q_num, ""), q["clean_model_answer"])
+                )
+
+        batch_scores = get_batch_hybrid_similarities(similarity_pairs, STOPWORDS)
 
         questions_eval = []
 
@@ -275,10 +386,12 @@ def evaluate_answers_from_paths(
                 similarity = 0.0
                 scores = {"semantic": 0.0, "keyword": 0.0, "char": 0.0, "hybrid": 0.0}
             else:
-                student_ans_clean = clean_text(correct_english_text(student_ans), remove_stopwords=False)
-                model_ans_clean = clean_text(correct_english_text(q["model_answer"]), remove_stopwords=False)
-                
-                scores = get_hybrid_similarity(student_ans_clean, model_ans_clean, STOPWORDS)
+                student_ans_clean = cleaned_student_answers.get(q_num, "")
+                model_ans_clean = q["clean_model_answer"]
+                pair_idx = similarity_index.get(q_num)
+                scores = batch_scores[pair_idx] if pair_idx is not None else get_hybrid_similarity(
+                    student_ans_clean, model_ans_clean, STOPWORDS
+                )
                 similarity = scores["hybrid"]
                 
                 # Awarded Marks = Semantic Similarity * Maximum Marks
@@ -290,20 +403,35 @@ def evaluate_answers_from_paths(
                 q_pct = (awarded / q_max) * 100 if q_max > 0 else 0.0
                 remark = determine_remark(awarded / q_max if q_max > 0 else 0.0)
             
-            # Print debugging logs for each question as requested
-            print(f"[DEBUG] Question Number: {q_num}")
-            print(f"[DEBUG] Maximum Marks: {q_max}")
-            print(f"[DEBUG] Model Answer: {q['model_answer']}")
-            print(f"[DEBUG] Student Answer: {student_ans}")
-            print(f"[DEBUG] Semantic Similarity Score: {similarity:.4f}")
-            print(f"[DEBUG] Awarded Marks: {awarded}")
-            print("----------------------------------------")
+            _debug(f"[DEBUG] Question Number: {q_num}")
+            _debug(f"[DEBUG] Maximum Marks: {q_max}")
+            _debug(f"[DEBUG] Model Answer: {q['model_answer']}")
+            _debug(f"[DEBUG] Student Answer: {student_ans}")
+            _debug(f"[DEBUG] Semantic Similarity Score: {similarity:.4f}")
+            _debug(f"[DEBUG] Awarded Marks: {awarded}")
+            _debug("----------------------------------------")
             
             main_num, sub_letter = parse_main_q_info(q_num)
             formatted_q_num = f"Q{main_num}({sub_letter})" if (main_num and sub_letter) else f"Q{q_num}"
+
+            expected_concepts = q.get("expected_concepts", [])
+            keywords = q.get("keywords", [])
+            feedback = generate_question_feedback(
+                question_text=q["question_text"],
+                model_answer=q["model_answer"],
+                student_answer=student_ans,
+                expected_concepts=expected_concepts,
+                keywords=keywords,
+                awarded=awarded,
+                max_marks=q_max,
+                similarity=similarity,
+                ocr_quality=ocr_quality,
+            )
+
             questions_eval.append({
                 "q_num": formatted_q_num,
                 "raw_q_num": q_num,
+                "sub_q": q.get("sub_q", sub_letter),
                 "pair_id": pair_id,
                 "pair_label": pair_label,
                 "option_label": option_label,
@@ -317,7 +445,17 @@ def evaluate_answers_from_paths(
                 "percentage": q_pct,
                 "remarks": remark,
                 "similarity": similarity,
-                "scores": scores
+                "scores": scores,
+                "keywords": keywords,
+                "expected_concepts": expected_concepts,
+                "difficulty": q.get("difficulty", "Medium"),
+                "question_type": q.get("question_type", "Conceptual"),
+                "learning_outcomes": q.get("learning_outcomes", ""),
+                "reason": feedback["reason"],
+                "strengths": feedback["strengths"],
+                "weaknesses": feedback["weaknesses"],
+                "missing_concepts": feedback["missing_concepts"],
+                "confidence_score": feedback["confidence_score"],
             })
 
         # Apply Best-of OR Pair selection for student total marks
@@ -455,3 +593,53 @@ async def evaluate_answers(
             full_marks=full_marks,
             wizard_id="direct_run"
         )
+
+
+async def evaluate_answers_async(
+    model_path: str,
+    student_paths: list[str],
+    full_marks: float,
+    student_usns: list[str] | None = None,
+    student_names: list[str] | None = None,
+    wizard_id: str = "default_run",
+) -> list[dict]:
+    """
+    Asynchronous evaluation wrapper for background tasks and progress tracking.
+    """
+    total_students = len(student_paths)
+    create_evaluation_job(wizard_id, total_students)
+
+    try:
+        results = await asyncio.to_thread(
+            evaluate_answers_from_paths,
+            model_path=model_path,
+            student_paths=student_paths,
+            full_marks=full_marks,
+            student_usns=student_usns,
+            student_names=student_names,
+            wizard_id=wizard_id,
+        )
+
+        from app.services.results_archive import archive_results
+
+        archive_results(results, full_marks)
+
+        results_json = json.dumps(results, default=str)
+        update_evaluation_job(
+            wizard_id,
+            current=total_students,
+            total=total_students,
+            current_student="Evaluation Complete",
+            status="completed",
+            results_json=results_json,
+        )
+        return results
+    except Exception as exc:  # noqa: BLE001
+        update_evaluation_job(
+            wizard_id,
+            current=0,
+            total=total_students,
+            status="failed",
+            error=str(exc),
+        )
+        raise exc

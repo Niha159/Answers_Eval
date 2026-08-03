@@ -1,4 +1,5 @@
 import os
+import asyncio
 import tempfile
 from pathlib import Path
 from dotenv import load_dotenv
@@ -6,13 +7,13 @@ from dotenv import load_dotenv
 # Load environment variables from .env file before other imports
 load_dotenv()
 
-from fastapi import FastAPI, File, Form, Request, UploadFile, HTTPException
-from fastapi.responses import HTMLResponse
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, Request, UploadFile, HTTPException, BackgroundTasks
+from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from app.services.evaluator import evaluate_answers, evaluate_answers_from_paths, RUNS_DIR
+from app.services.db_service import get_evaluation_job
+from app.services.evaluator import evaluate_answers, evaluate_answers_from_paths, evaluate_answers_async, RUNS_DIR
 from app.services.results_archive import (
     archive_results,
     delete_results_by_indices,
@@ -35,9 +36,23 @@ app = FastAPI(title="Student Descriptive Answer Evaluation System")
 app.mount("/static", StaticFiles(directory="app/static"), name="static")
 templates = Jinja2Templates(directory="app/templates")
 
+
+@app.on_event("startup")
+async def warmup_models() -> None:
+    """Load ML models once at startup so the first evaluation is not blocked."""
+    loop = asyncio.get_running_loop()
+
+    def _load() -> None:
+        from app.services.semantic_service import _get_model
+        _get_model()
+
+    await loop.run_in_executor(None, _load)
+
+
 def check_gemini_key() -> bool:
     key = os.getenv("GEMINI_API_KEY", "").strip()
     return bool(key and "your_gemini_api_key" not in key)
+
 
 templates.env.globals["has_gemini_key"] = check_gemini_key
 
@@ -94,6 +109,212 @@ async def dashboard_results_download() -> FileResponse:
         csv_path.write_text("timestamp,usn,student_name,similarity,marks,full_marks\n", encoding="utf-8")
     return FileResponse(path=str(csv_path), filename="all_results.csv", media_type="text/csv")
 
+
+# ============================================================================
+# STAGE 1: UPLOAD FILES (Post files and immediately redirect to /full-marks)
+# ============================================================================
+
+@app.post("/upload")
+async def upload_files(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    model_answer: UploadFile = File(...),
+    student_answers: list[UploadFile] = File(...),
+    usn_list: str = Form(""),
+    name_list: str = Form(""),
+) -> RedirectResponse:
+    wizard_gc()
+    wizard_id = get_or_create_wizard_id(request.cookies.get(WIZARD_COOKIE))
+    
+    # Store model file
+    model_content = await model_answer.read()
+    put_model_file(wizard_id, model_answer.filename or "model", model_content)
+
+    # Store student answer files
+    files: list[tuple[str, bytes]] = []
+    for f in student_answers:
+        files.append((f.filename or "student", await f.read()))
+    put_student_files(wizard_id, files)
+
+    # Store optional metadata lists
+    raw_usns = [u.strip() for u in usn_list.replace(",", "\n").splitlines() if u.strip()]
+    if raw_usns:
+        set_student_usns(wizard_id, raw_usns)
+
+    raw_names = [p.strip() for p in name_list.replace(",", "\n").splitlines() if p.strip()]
+    if raw_names:
+        set_student_names(wizard_id, raw_names)
+
+    # Preload OCR extraction in background so OCR is ready immediately
+    ocr_jobs = [(model_answer.filename or "model", model_content)] + files
+    def _preload_ocr() -> None:
+        from app.services.ocr_service import extract_text_from_paths_parallel
+        extract_text_from_paths_parallel(ocr_jobs)
+    
+    background_tasks.add_task(_preload_ocr)
+
+    resp = RedirectResponse(url="/full-marks", status_code=303)
+    resp.set_cookie(WIZARD_COOKIE, wizard_id, httponly=True, samesite="lax")
+    return resp
+
+
+# ============================================================================
+# STAGE 2: OCR EXTRACTION
+# ============================================================================
+
+@app.post("/ocr")
+async def run_ocr_stage(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> JSONResponse:
+    wizard_id = request.cookies.get(WIZARD_COOKIE)
+    if not wizard_id:
+        raise HTTPException(status_code=400, detail="No active session found.")
+    state = get_state(wizard_id)
+    if not state or not state.model_path or not state.student_paths:
+        raise HTTPException(status_code=400, detail="Model answer or student files missing.")
+
+    def _preload_ocr_cache() -> None:
+        from app.services.ocr_service import extract_text_from_paths_parallel
+        ocr_jobs = [(Path(state.model_path).name, Path(state.model_path).read_bytes())]
+        for sp in state.student_paths:
+            ocr_jobs.append((Path(sp).name, Path(sp).read_bytes()))
+        extract_text_from_paths_parallel(ocr_jobs)
+
+    background_tasks.add_task(_preload_ocr_cache)
+    return JSONResponse({"status": "ocr_started", "wizard_id": wizard_id})
+
+
+# ============================================================================
+# STAGE 3: MAXIMUM MARKS ENTRY
+# ============================================================================
+
+@app.get("/full-marks", response_class=HTMLResponse)
+async def full_marks_get(request: Request) -> HTMLResponse:
+    wizard_gc()
+    wizard_id = get_or_create_wizard_id(request.cookies.get(WIZARD_COOKIE))
+    state = get_state(wizard_id)
+    resp = templates.TemplateResponse(
+        request,
+        "full_marks.html",
+        {"request": request, "wizard_id": wizard_id, "state": state, "error": None},
+    )
+    resp.set_cookie(WIZARD_COOKIE, wizard_id, httponly=True, samesite="lax")
+    return resp
+
+
+@app.post("/save-full-marks")
+async def save_full_marks_post(
+    request: Request,
+    full_marks: float = Form(10.0),
+) -> JSONResponse:
+    wizard_id = get_or_create_wizard_id(request.cookies.get(WIZARD_COOKIE))
+    set_full_marks(wizard_id, full_marks)
+    return JSONResponse({"status": "ok", "wizard_id": wizard_id, "full_marks": full_marks})
+
+
+# ============================================================================
+# STAGE 4: EVALUATION (ASYNCHRONOUS PIPELINE)
+# ============================================================================
+
+@app.post("/evaluate")
+async def evaluate_post(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    full_marks: float = Form(10.0),
+) -> JSONResponse:
+    wizard_gc()
+    wizard_id = get_or_create_wizard_id(request.cookies.get(WIZARD_COOKIE))
+    state = get_state(wizard_id)
+    if not state or not state.model_path:
+        raise HTTPException(status_code=400, detail="Please upload the model answer key first.")
+    if not state.student_paths:
+        raise HTTPException(status_code=400, detail="Please upload at least one student answer sheet.")
+
+    set_full_marks(wizard_id, full_marks)
+
+    # Launch asynchronous background evaluation job
+    background_tasks.add_task(
+        evaluate_answers_async,
+        model_path=state.model_path,
+        student_paths=state.student_paths,
+        full_marks=full_marks,
+        student_usns=state.student_usns,
+        student_names=state.student_names,
+        wizard_id=wizard_id,
+    )
+
+    resp = JSONResponse({"status": "started", "wizard_id": wizard_id})
+    resp.set_cookie(WIZARD_COOKIE, wizard_id, httponly=True, samesite="lax")
+    return resp
+
+
+@app.get("/progress")
+async def get_progress(request: Request, wizard_id: str | None = None) -> JSONResponse:
+    target_id = wizard_id or request.cookies.get(WIZARD_COOKIE)
+    if not target_id:
+        return JSONResponse({"status": "idle", "current": 0, "total": 0, "percentage": 0.0, "current_student": ""})
+
+    job = get_evaluation_job(target_id)
+    if not job:
+        return JSONResponse({"status": "idle", "current": 0, "total": 0, "percentage": 0.0, "current_student": ""})
+
+    return JSONResponse({
+        "status": job["status"],
+        "current": job["current"],
+        "total": job["total"],
+        "percentage": job["percentage"],
+        "current_student": job["current_student"],
+        "error": job["error"],
+    })
+
+
+# ============================================================================
+# STAGE 5 & 6: GENERATE MARKS & EXPORT RESULTS
+# ============================================================================
+
+@app.get("/results", response_class=HTMLResponse)
+async def results_get(request: Request, wizard_id: str | None = None) -> HTMLResponse:
+    target_id = wizard_id or request.cookies.get(WIZARD_COOKIE)
+    state = get_state(target_id) if target_id else None
+    
+    job = get_evaluation_job(target_id) if target_id else None
+    results = job["results"] if job and job.get("results") else (state.results if state else None)
+
+    if not results and target_id and state and state.model_path and state.student_paths:
+        # Fallback if accessed before async task DB store completed
+        try:
+            results = evaluate_answers_from_paths(
+                model_path=state.model_path,
+                student_paths=state.student_paths,
+                full_marks=state.full_marks or 10.0,
+                student_usns=state.student_usns,
+                student_names=state.student_names,
+                wizard_id=target_id,
+            )
+        except Exception:
+            results = []
+
+    resp = templates.TemplateResponse(
+        request,
+        "results.html",
+        {
+            "request": request,
+            "wizard_id": target_id,
+            "state": state,
+            "results": results or [],
+            "error": job.get("error") if job else None,
+            "saved_path": True if results else False,
+        },
+    )
+    if target_id:
+        resp.set_cookie(WIZARD_COOKIE, target_id, httponly=True, samesite="lax")
+    return resp
+
+
+# ============================================================================
+# WIZARD STEP BACKWARD COMPATIBILITY ALIASES
+# ============================================================================
 
 @app.get("/wizard/model", response_class=HTMLResponse)
 async def wizard_model_get(request: Request) -> HTMLResponse:
@@ -211,7 +432,7 @@ async def wizard_students_post(
     state = get_state(wizard_id)
     resp = templates.TemplateResponse(
         request,
-        "step_marks.html",
+        "full_marks.html",
         {"request": request, "wizard_id": wizard_id, "state": state, "error": None},
     )
     resp.set_cookie(WIZARD_COOKIE, wizard_id, httponly=True, samesite="lax")
@@ -220,21 +441,13 @@ async def wizard_students_post(
 
 @app.get("/wizard/marks", response_class=HTMLResponse)
 async def wizard_marks_get(request: Request) -> HTMLResponse:
-    wizard_gc()
-    wizard_id = get_or_create_wizard_id(request.cookies.get(WIZARD_COOKIE))
-    state = get_state(wizard_id)
-    resp = templates.TemplateResponse(
-        request,
-        "step_marks.html",
-        {"request": request, "wizard_id": wizard_id, "state": state, "error": None},
-    )
-    resp.set_cookie(WIZARD_COOKIE, wizard_id, httponly=True, samesite="lax")
-    return resp
+    return await full_marks_get(request)
 
 
 @app.post("/wizard/evaluate", response_class=HTMLResponse)
 async def wizard_evaluate_post(
     request: Request,
+    background_tasks: BackgroundTasks,
     full_marks: float = Form(10.0),
 ) -> HTMLResponse:
     wizard_gc()
@@ -255,7 +468,8 @@ async def wizard_evaluate_post(
 
     set_full_marks(wizard_id, full_marks)
     try:
-        results = evaluate_answers_from_paths(
+        results = await asyncio.to_thread(
+            evaluate_answers_from_paths,
             model_path=state.model_path,
             student_paths=state.student_paths,
             full_marks=full_marks,
@@ -279,56 +493,14 @@ async def wizard_evaluate_post(
     except Exception as exc:  # noqa: BLE001
         resp = templates.TemplateResponse(
             request,
-            "step_marks.html",
+            "full_marks.html",
             {"request": request, "wizard_id": wizard_id, "state": state, "error": str(exc)},
         )
     resp.set_cookie(WIZARD_COOKIE, wizard_id, httponly=True, samesite="lax")
     return resp
 
 
-@app.post("/evaluate", response_class=HTMLResponse)
-async def evaluate(
-    request: Request,
-    model_answer: UploadFile = File(...),
-    student_answers: list[UploadFile] = File(...),
-    full_marks: float = Form(10.0),
-) -> HTMLResponse:
-    wizard_gc()
-    wizard_id = get_or_create_wizard_id(request.cookies.get(WIZARD_COOKIE))
-    try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_model = Path(tmpdir) / model_answer.filename
-            tmp_model.write_bytes(await model_answer.read())
-            
-            tmp_students = []
-            for s in student_answers:
-                p = Path(tmpdir) / s.filename
-                p.write_bytes(await s.read())
-                tmp_students.append(str(p))
-                
-            results = evaluate_answers_from_paths(
-                model_path=str(tmp_model),
-                student_paths=tmp_students,
-                full_marks=full_marks,
-                wizard_id=wizard_id,
-            )
-        resp = templates.TemplateResponse(
-            request,
-            "index.html",
-            {"request": request, "results": results, "error": None},
-        )
-        resp.set_cookie(WIZARD_COOKIE, wizard_id, httponly=True, samesite="lax")
-        return resp
-    except Exception as exc:  # noqa: BLE001
-        resp = templates.TemplateResponse(
-            request,
-            "index.html",
-            {"request": request, "results": None, "error": str(exc)},
-        )
-        resp.set_cookie(WIZARD_COOKIE, wizard_id, httponly=True, samesite="lax")
-        return resp
-
-
+# Download routes
 @app.get("/wizard/download/summary")
 async def wizard_download_summary(request: Request) -> FileResponse:
     wizard_id = request.cookies.get(WIZARD_COOKIE)

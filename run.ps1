@@ -17,8 +17,23 @@ Write-Host "  Student Descriptive Answer Evaluation System" -ForegroundColor Gre
 Write-Host "======================================================================" -ForegroundColor Cyan
 Write-Host ""
 
-Write-Host "Installing/updating Python dependencies..." -ForegroundColor Yellow
-& $VenvPython -m pip install -q -r requirements.txt python-dotenv
+Write-Host "Checking Python dependencies..." -ForegroundColor Yellow
+$ReqFile = Join-Path $Root "requirements.txt"
+$ReqStamp = Join-Path $Root ".deps.stamp"
+$NeedsInstall = $true
+if ((Test-Path $ReqStamp) -and (Test-Path $ReqFile)) {
+    $StampTime = (Get-Item $ReqStamp).LastWriteTimeUtc
+    $ReqTime = (Get-Item $ReqFile).LastWriteTimeUtc
+    if ($StampTime -ge $ReqTime) {
+        $NeedsInstall = $false
+    }
+}
+if ($NeedsInstall) {
+    & $VenvPython -m pip install -q -r requirements.txt python-dotenv
+    Set-Content -Path $ReqStamp -Value (Get-Date -Format o)
+} else {
+    Write-Host "Dependencies up to date." -ForegroundColor Green
+}
 
 $Tesseract = "C:\Program Files\Tesseract-OCR\tesseract.exe"
 if (-not (Test-Path $Tesseract)) {
@@ -38,4 +53,4 @@ Write-Host "Press Ctrl+C to stop." -ForegroundColor Gray
 Write-Host ""
 
 Start-Process $Url
-& $VenvPython -m uvicorn app.main:app --reload --port $Port --host $HostName
+& $VenvPython -m uvicorn app.main:app --port $Port --host $HostName

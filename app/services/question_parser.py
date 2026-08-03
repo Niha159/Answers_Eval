@@ -13,7 +13,7 @@ QUESTION_HEADER_PATTERN = re.compile(
         (?:(?:q(?:uestion)?|ques|qn)\s*[-.:]?\s*)?
         0?(?:[1-9]|1[0-9])
         (?:
-            \s*[\(\.]?\s*[a-zA-Z]\s*[\)\.]?
+            \s*[\(\.\-]?\s*[a-zA-Z]\s*[\)\.]?
             | [a-zA-Z]
         )
         (?:\s*[\]\)])?
@@ -122,7 +122,7 @@ def normalize_q_num(raw: str | None) -> str | None:
     cleaned = cleaned.strip()
 
     patterns = [
-        r"^0?([1-9]|1[0-9])\s*[\(\.]?\s*([a-zA-Z])\s*[\)\.]?$",
+        r"^0?([1-9]|1[0-9])\s*[\(\.\-]?\s*([a-zA-Z])\s*[\)\.]?$",
         r"^0?([1-9]|1[0-9])([a-zA-Z])$",
     ]
 
@@ -414,6 +414,61 @@ def _split_subquestion_blocks(blocks: list[dict]) -> list[dict]:
     return result
 
 
+def _extract_keywords(text: str) -> list[str]:
+    from app.services.text_utils import STOPWORDS
+    words = re.findall(r"\b[A-Za-z0-9_\-]{3,}\b", text)
+    seen = set()
+    keywords = []
+    for w in words:
+        wl = w.lower()
+        if wl not in STOPWORDS and wl not in seen and not wl.isdigit():
+            seen.add(wl)
+            keywords.append(w)
+    return keywords[:10]
+
+
+def _extract_expected_concepts(text: str) -> list[str]:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    concepts = []
+    for line in lines:
+        cleaned = re.sub(r"^[\*\-\•\d+\.]+\s*", "", line).strip()
+        if len(cleaned) > 10:
+            concepts.append(cleaned)
+    if not concepts and text.strip():
+        # Fallback to sentence splitting
+        sentences = [s.strip() for s in re.split(r"[.!?]\s+", text) if len(s.strip()) > 10]
+        concepts = sentences[:5]
+    return concepts[:5]
+
+
+def _determine_difficulty(question_text: str, model_answer: str, max_marks: float | None) -> str:
+    m = max_marks or 5.0
+    word_count = len(model_answer.split())
+    if m >= 10.0 or word_count > 150:
+        return "Hard"
+    if m >= 5.0 or word_count > 60:
+        return "Medium"
+    return "Easy"
+
+
+def _determine_question_type(question_text: str) -> str:
+    q_lower = question_text.lower()
+    if any(k in q_lower for k in ["calculate", "solve", "compute", "evaluate", "formula", "numerical"]):
+        return "Numerical"
+    if any(k in q_lower for k in ["differentiate", "compare", "analyze", "why", "contrast"]):
+        return "Analytical"
+    if any(k in q_lower for k in ["explain", "describe", "discuss", "elaborate", "write short notes"]):
+        return "Descriptive"
+    return "Conceptual"
+
+
+def _determine_learning_outcomes(question_text: str, model_answer: str) -> str:
+    q_text = question_text.strip()
+    if q_text:
+        return f"Demonstrate mastery in answering: {q_text[:80]}"
+    return "Demonstrate conceptual and technical understanding of the topic."
+
+
 def parse_model_questions(text: str) -> list[dict]:
     blocks = _merge_question_blocks(
         _collect_question_blocks(text),
@@ -437,12 +492,29 @@ def parse_model_questions(text: str) -> list[dict]:
             continue
 
         seen_q_nums.add(q_num)
+        
+        # Sub-question letter extraction if available
+        sub_m = re.search(r"([a-zA-Z])$", q_num)
+        sub_q = sub_m.group(1).lower() if sub_m else ""
+        
+        keywords = _extract_keywords(model_answer)
+        expected_concepts = _extract_expected_concepts(model_answer)
+        difficulty = _determine_difficulty(question_text, model_answer, max_marks)
+        q_type = _determine_question_type(question_text)
+        learning_outcome = _determine_learning_outcomes(question_text, model_answer)
+
         questions.append(
             {
                 "q_num": q_num,
+                "sub_q": sub_q,
                 "question_text": question_text.strip() or f"Question {q_num}",
                 "model_answer": model_answer.strip(),
                 "max_marks": max_marks,
+                "keywords": keywords,
+                "expected_concepts": expected_concepts,
+                "difficulty": difficulty,
+                "question_type": q_type,
+                "learning_outcomes": learning_outcome,
             }
         )
 

@@ -21,6 +21,8 @@ class WizardState:
     student_usns: list[str] | None = None
     student_names: list[str] | None = None
     full_marks: float | None = None
+    question_marks: dict[str, float] | None = None
+    results: list[dict] | None = None
 
 
 def get_or_create_wizard_id(existing: str | None) -> str:

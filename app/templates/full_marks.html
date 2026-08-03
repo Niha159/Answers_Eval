@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+
+{% block title %}Stage 3 · Maximum Marks & Evaluation{% endblock %}
+
+{% block content %}
+  {% set current_step = "marks" %}
+  {% set current_index = 2 %}
+  {% include "partials_progress.html" %}
+
+  <section class="card card-lg">
+    <div class="card-head">
+      <h1 class="h1">Maximum Marks Entry</h1>
+      <p class="muted">Enter total paper full marks and start automated evaluation.</p>
+    </div>
+
+    {% if error %}
+      <div class="alert alert-error">{{ error }}</div>
+    {% endif %}
+
+    <div class="summary">
+      <div class="summary-item">
+        <div class="summary-k">Model Answer Key</div>
+        <div class="summary-v">{{ state.model_path and "Uploaded" or "Missing" }}</div>
+      </div>
+      <div class="summary-item">
+        <div class="summary-k">Student Answer Sheets</div>
+        <div class="summary-v">{{ state.student_paths and (state.student_paths|length) or 0 }} files</div>
+      </div>
+    </div>
+
+    <form action="/evaluate" method="post" class="form" id="evaluate-form">
+      <label class="field">
+        <span class="field-label">Full Marks (Maximum Total Marks)</span>
+        <input class="input" type="number" name="full_marks" id="full-marks-input" value="{{ state.full_marks or 10 }}" min="1" step="0.5" required />
+      </label>
+
+      <div class="actions" style="display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;">
+        <a class="btn btn-ghost" href="/">Back to Upload</a>
+        <button class="btn btn-primary" type="submit" id="evaluate-btn" style="display: inline-flex; align-items: center; gap: 0.5rem;">
+          <span id="btn-spinner" class="inline-spinner" hidden></span>
+          <span id="btn-text">Evaluate Answers</span>
+        </button>
+      </div>
+    </form>
+
+    <!-- Non-blocking Progress Indicator -->
+    <div id="eval-progress-container" class="eval-progress-container" style="margin-top: 1.5rem; display: none;">
+      <div class="progress-info" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; font-weight: 600;">
+        <span id="progress-status-text">Starting evaluation…</span>
+        <span id="progress-percentage-text">0%</span>
+      </div>
+      <div class="progress-bar-track" style="width: 100%; height: 12px; background: rgba(226, 232, 240, 0.5); border-radius: 6px; overflow: hidden; position: relative;">
+        <div id="progress-bar-fill" class="progress-bar-fill" style="width: 0%; height: 100%; background: linear-gradient(90deg, #2563eb, #3b82f6); transition: width 0.3s ease; border-radius: 6px;"></div>
+      </div>
+      <p id="progress-student-text" class="muted" style="margin-top: 0.5rem; font-size: 0.9rem;">
+        Processing students concurrently in background…
+      </p>
+    </div>
+  </section>
+
+  <style>
+    .inline-spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(255, 255, 255, 0.3);
+      border-top-color: #ffffff;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+
+  <script>
+    document.getElementById("evaluate-form")?.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      const btn = document.getElementById("evaluate-btn");
+      const btnSpinner = document.getElementById("btn-spinner");
+      const btnText = document.getElementById("btn-text");
+      const progressContainer = document.getElementById("eval-progress-container");
+      const progressStatus = document.getElementById("progress-status-text");
+      const progressPercentage = document.getElementById("progress-percentage-text");
+      const progressBarFill = document.getElementById("progress-bar-fill");
+      const progressStudent = document.getElementById("progress-student-text");
+
+      btn.disabled = true;
+      btnSpinner.hidden = false;
+      btnText.textContent = "Evaluating…";
+      progressContainer.style.display = "block";
+
+      const formData = new FormData(this);
+
+      try {
+        // First save full marks
+        await fetch("/save-full-marks", {
+          method: "POST",
+          body: formData,
+        });
+
+        // Trigger async evaluation
+        const evalResp = await fetch("/evaluate", {
+          method: "POST",
+          body: formData,
+        });
+        const evalData = await evalResp.json();
+        const wizardId = evalData.wizard_id;
+
+        // Poll progress endpoint asynchronously without blocking the UI
+        const pollInterval = setInterval(async () => {
+          try {
+            const progResp = await fetch("/progress?wizard_id=" + encodeURIComponent(wizardId || ""));
+            const prog = await progResp.json();
+
+            if (prog.status === "running") {
+              const current = prog.current || 0;
+              const total = prog.total || 1;
+              const pct = Math.min(100, Math.round(prog.percentage || (current / total) * 100));
+              
+              progressStatus.textContent = `Evaluating... (${current} of ${total} students)`;
+              progressPercentage.textContent = pct + "%";
+              progressBarFill.style.width = pct + "%";
+              if (prog.current_student) {
+                progressStudent.textContent = `Processing student: ${prog.current_student}`;
+              }
+            } else if (prog.status === "completed") {
+              clearInterval(pollInterval);
+              progressStatus.textContent = "Evaluation complete! Redirecting to results…";
+              progressPercentage.textContent = "100%";
+              progressBarFill.style.width = "100%";
+              setTimeout(() => {
+                window.location.href = "/results";
+              }, 800);
+            } else if (prog.status === "failed") {
+              clearInterval(pollInterval);
+              btn.disabled = false;
+              btnSpinner.hidden = true;
+              btnText.textContent = "Evaluate Answers";
+              progressStatus.textContent = "Evaluation encountered an error.";
+              alert("Evaluation error: " + (prog.error || "Unknown error occurred"));
+            }
+          } catch (e) {
+            console.error("Progress poll error:", e);
+          }
+        }, 1000);
+
+      } catch (err) {
+        btn.disabled = false;
+        btnSpinner.hidden = true;
+        btnText.textContent = "Evaluate Answers";
+        alert("Failed to start evaluation: " + err.message);
+      }
+    });
+  </script>
+{% endblock %}

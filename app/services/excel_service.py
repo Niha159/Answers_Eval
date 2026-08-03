@@ -121,7 +121,7 @@ def generate_individual_student_excel(
     start_row = 13
     ws.cell(row=start_row - 1, column=1, value="Question-wise Evaluation").font = font_section
     
-    q_headers = ["Question No.", "OR Pair", "OR Choice Status", "Maximum Marks", "Marks Awarded", "Percentage", "Remarks"]
+    q_headers = ["Question No.", "OR Pair", "OR Choice Status", "Maximum Marks", "Marks Awarded", "Percentage", "Remarks", "Evaluation Reason & Missing Concepts"]
     for col_idx, text in enumerate(q_headers, 1):
         cell = ws.cell(row=start_row, column=col_idx, value=text)
         cell.font = font_header
@@ -134,6 +134,11 @@ def generate_individual_student_excel(
     for idx, q in enumerate(questions_eval):
         or_status = q.get("or_status", "Included in Total")
         pair_label = q.get("pair_label", "-")
+        reason_text = q.get("reason", "")
+        missing = q.get("missing_concepts", [])
+        if missing:
+            reason_text += f" [Missing: {', '.join(missing[:3])}]"
+
         row_vals = [
             q["q_num"],
             pair_label,
@@ -141,7 +146,8 @@ def generate_individual_student_excel(
             q["max_marks"],
             q["marks_awarded"],
             f"{q['percentage']:.1f}%" if isinstance(q['percentage'], (int, float)) else q['percentage'],
-            q["remarks"]
+            q["remarks"],
+            reason_text
         ]
         for col_idx, val in enumerate(row_vals, 1):
             cell = ws.cell(row=current_row, column=col_idx, value=val)
@@ -170,7 +176,8 @@ def generate_individual_student_excel(
         max_marks,
         marks_awarded,
         f"{percentage:.1f}%",
-        f"Performance: {performance}"
+        f"Performance: {performance}",
+        "Evaluated with Automated University Grading Rules"
     ]
     for col_idx, val in enumerate(total_row_vals, 1):
         cell = ws.cell(row=current_row, column=col_idx, value=val)

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import tempfile
 import base64
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -16,16 +18,21 @@ import pytesseract
 from fastapi import UploadFile
 from pdf2image import convert_from_path
 from google.cloud import vision
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 import fitz  # PyMuPDF
+
+from app.services.db_service import get_cached_ocr, save_cached_ocr
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".pdf"}
 OCR_PROVIDER = os.getenv("OCR_PROVIDER", "google").strip().lower()
 GOOGLE_OCR_TIMEOUT_SECONDS = float(os.getenv("GOOGLE_OCR_TIMEOUT_SECONDS", "8"))
-PDF_RENDER_SCALE = float(os.getenv("PDF_RENDER_SCALE", "2.0"))
-GEMINI_OCR_MAX_DIMENSION = int(os.getenv("GEMINI_OCR_MAX_DIMENSION", "1600"))
-GEMINI_OCR_TIMEOUT_SECONDS = float(os.getenv("GEMINI_OCR_TIMEOUT_SECONDS", "90"))
-GEMINI_PDF_MAX_BYTES = int(os.getenv("GEMINI_PDF_MAX_BYTES", "1500000"))
+PDF_RENDER_SCALE = float(os.getenv("PDF_RENDER_SCALE", "1.5"))
+GEMINI_OCR_MAX_DIMENSION = int(os.getenv("GEMINI_OCR_MAX_DIMENSION", "1400"))
+GEMINI_OCR_TIMEOUT_SECONDS = float(os.getenv("GEMINI_OCR_TIMEOUT_SECONDS", "45"))
+GEMINI_PDF_MAX_BYTES = int(os.getenv("GEMINI_PDF_MAX_BYTES", "1200000"))
+OCR_MAX_WORKERS = max(1, int(os.getenv("OCR_MAX_WORKERS", "3")))
+OCR_MAX_PDF_PAGES = max(1, int(os.getenv("OCR_MAX_PDF_PAGES", "20")))
+_ocr_cache: dict[str, str] = {}
 
 
 def _configure_tesseract_binary() -> None:
@@ -85,7 +92,9 @@ def _extract_text_with_gemini(content: bytes) -> str:
         return ""
 
     preferred_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
-    models_to_try = list(dict.fromkeys([preferred_model, "gemini-3.1-flash-lite"]))
+    models_to_try = list(
+        dict.fromkeys([preferred_model, "gemini-3.1-flash-lite", "gemini-flash-lite-latest"])
+    )
 
     base64_data = base64.b64encode(prepared_content).decode("utf-8")
     
@@ -175,14 +184,72 @@ async def extract_text_from_upload(file: UploadFile) -> str:
     return _extract_text_from_image_bytes(content)
 
 
+def _cache_key(filename: str, content: bytes) -> str:
+    digest = hashlib.sha256(content).hexdigest()
+    return f"{Path(filename or 'file').suffix.lower()}:{digest}"
+
+
 def extract_text_from_bytes(filename: str, content: bytes) -> str:
     ext = _validate_extension(filename or "")
     if not content:
         return ""
 
-    if ext == ".pdf":
-        return _extract_text_from_pdf_bytes(content)
+    cache_key = _cache_key(filename, content)
+    # 1. Memory cache check
+    cached = _ocr_cache.get(cache_key)
+    if cached is not None:
+        print(f"[OCR] Memory cache hit for {filename}")
+        return cached
 
+    # 2. SQLite DB cache check
+    content_hash = hashlib.sha256(content).hexdigest()
+    db_cached = get_cached_ocr(content_hash)
+    if db_cached is not None:
+        print(f"[OCR] DB cache hit for {filename}")
+        _ocr_cache[cache_key] = db_cached
+        return db_cached
+
+    # 3. OCR extraction
+    if ext == ".pdf":
+        text = _extract_text_from_pdf_bytes(content)
+    else:
+        text = _extract_text_from_image_file(content)
+
+    _ocr_cache[cache_key] = text
+    save_cached_ocr(content_hash, filename, text)
+    return text
+
+
+def extract_text_from_paths_parallel(
+    files: list[tuple[str, bytes]],
+) -> dict[str, str]:
+    """OCR multiple files concurrently. Returns {filename: text}."""
+    if not files:
+        return {}
+
+    if len(files) == 1:
+        name, content = files[0]
+        return {name: extract_text_from_bytes(name, content)}
+
+    results: dict[str, str] = {}
+    workers = min(OCR_MAX_WORKERS, len(files))
+    print(f"[OCR] Processing {len(files)} file(s) with up to {workers} workers...")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {
+            pool.submit(extract_text_from_bytes, name, content): name
+            for name, content in files
+        }
+        for future in as_completed(future_map):
+            name = future_map[future]
+            try:
+                results[name] = future.result()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[OCR] Failed for {name}: {exc}")
+                results[name] = ""
+    return results
+
+
+def _extract_text_from_image_file(content: bytes) -> str:
     # 1. Try Gemini OCR if key is set
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     if gemini_key:
@@ -200,32 +267,81 @@ def extract_text_from_bytes(filename: str, content: bytes) -> str:
     return _extract_text_from_image_bytes(content)
 
 
+def _image_to_gemini_bytes(image: Image.Image) -> bytes:
+    img = ImageOps.exif_transpose(image).convert("RGB")
+    if max(img.size) > GEMINI_OCR_MAX_DIMENSION:
+        img = img.copy()
+        img.thumbnail(
+            (GEMINI_OCR_MAX_DIMENSION, GEMINI_OCR_MAX_DIMENSION),
+            Image.Resampling.LANCZOS,
+        )
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85, optimize=True)
+    return buf.getvalue()
+
+
+def _ocr_pdf_page(page: Image.Image, use_gemini: bool) -> str:
+    if use_gemini:
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if gemini_key:
+            gemini_text = _extract_text_with_gemini(_image_to_gemini_bytes(page))
+            if gemini_text.strip():
+                return gemini_text
+    return _extract_text_from_image(page, fast_mode=True, skip_gemini=True)
+
+
+def _ocr_pdf_pages(content: bytes, use_gemini: bool = True) -> str:
+    pages = _render_pdf_pages_with_pymupdf(content)
+    if not pages:
+        return ""
+
+    pages = pages[:OCR_MAX_PDF_PAGES]
+    mode = "Gemini" if use_gemini else "Tesseract"
+    print(f"[OCR] {mode} OCR on {len(pages)} PDF page(s)...")
+
+    text_blocks: list[str] = [""] * len(pages)
+    if len(pages) == 1:
+        text_blocks[0] = _ocr_pdf_page(pages[0], use_gemini=use_gemini)
+    else:
+        workers = min(OCR_MAX_WORKERS, len(pages))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(_ocr_pdf_page, page, use_gemini): index
+                for index, page in enumerate(pages)
+            }
+            for future in as_completed(future_map):
+                index = future_map[future]
+                try:
+                    text_blocks[index] = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[OCR] PDF page {index + 1} failed: {exc}")
+    return "\n".join(block for block in text_blocks if block.strip())
+
+
 def _extract_text_from_image_bytes(content: bytes) -> str:
     image = Image.open(io.BytesIO(content))
     return _extract_text_from_image(image, fast_mode=False)
 
 
-def _extract_text_from_image(image: Image.Image, fast_mode: bool = False) -> str:
-    # 1. Try Gemini OCR if key is set
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if gemini_key:
-        img_byte_arr = io.BytesIO()
-        image.save(img_byte_arr, format='JPEG')
-        img_bytes = img_byte_arr.getvalue()
-        gemini_text = _extract_text_with_gemini(img_bytes)
-        if gemini_text.strip():
-            return gemini_text
+def _extract_text_from_image(
+    image: Image.Image, fast_mode: bool = False, skip_gemini: bool = False
+) -> str:
+    if not skip_gemini:
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if gemini_key:
+            img_byte_arr = io.BytesIO()
+            image.save(img_byte_arr, format="JPEG", quality=85, optimize=True)
+            gemini_text = _extract_text_with_gemini(img_byte_arr.getvalue())
+            if gemini_text.strip():
+                return gemini_text
 
-    # 2. Try Google Vision OCR (if configured)
-    if OCR_PROVIDER == "google" and _can_use_google_vision():
-        img_byte_arr = io.BytesIO()
-        image.save(img_byte_arr, format='JPEG')
-        img_bytes = img_byte_arr.getvalue()
-        google_text = _extract_text_with_google_vision(img_bytes)
-        if google_text.strip():
-            return google_text
+        if OCR_PROVIDER == "google" and _can_use_google_vision():
+            img_byte_arr = io.BytesIO()
+            image.save(img_byte_arr, format="JPEG", quality=85, optimize=True)
+            google_text = _extract_text_with_google_vision(img_byte_arr.getvalue())
+            if google_text.strip():
+                return google_text
 
-    # 3. Fallback to Tesseract
     prepared_images = _prepare_image_variants(image, fast_mode=fast_mode)
     return _run_ocr_variants(prepared_images, fast_mode=fast_mode)
 
@@ -270,31 +386,49 @@ def _can_use_google_vision() -> bool:
         return False
 
 
+def _preprocess_image_for_ocr(image: Image.Image) -> Image.Image:
+    """
+    Applies image preprocessing before OCR:
+    - Orientation correction via EXIF
+    - Grayscale conversion & contrast normalization
+    - Sharpness enhancement for handwritten strokes
+    - Noise filtering
+    """
+    img = ImageOps.exif_transpose(image).convert("L")
+    # Autocontrast & brightness normalization
+    img = ImageOps.autocontrast(img, cutoff=1)
+    
+    # Enhance sharpness for handwritten strokes
+    enhancer = ImageEnhance.Sharpness(img)
+    img = enhancer.enhance(1.8)
+
+    # Contrast boost
+    contrast_enhancer = ImageEnhance.Contrast(img)
+    img = contrast_enhancer.enhance(1.4)
+    
+    return img
+
+
 def _prepare_image_variants(image: Image.Image, fast_mode: bool = False) -> list[Image.Image]:
-    base = ImageOps.exif_transpose(image).convert("L")
-    # Improve OCR on mobile photos of handwritten pages.
-    scale_factor = 1 if fast_mode else 2
+    base = _preprocess_image_for_ocr(image)
+    scale_factor = 1.0 if fast_mode else 1.5
     enlarged = base.resize(
         (max(1, int(base.width * scale_factor)), max(1, int(base.height * scale_factor))),
         Image.Resampling.LANCZOS,
     )
-    denoised = enlarged.filter(ImageFilter.MedianFilter(size=3))
-    sharpened = denoised.filter(ImageFilter.SHARPEN)
-    high_contrast = ImageOps.autocontrast(sharpened)
+    high_contrast = ImageOps.autocontrast(enlarged)
 
     if fast_mode:
         return [high_contrast]
 
-    binary = high_contrast.point(lambda p: 255 if p > 160 else 0, mode="1").convert("L")
-    soft_binary = high_contrast.point(lambda p: 255 if p > 135 else 0, mode="1").convert("L")
-    return [high_contrast, binary, soft_binary]
+    binary = high_contrast.point(lambda p: 255 if p > 150 else 0, mode="1").convert("L")
+    return [high_contrast, binary]
 
 
 def _run_ocr_variants(images: list[Image.Image], fast_mode: bool = False) -> str:
     configs = ["--oem 3 --psm 6"] if fast_mode else [
         "--oem 3 --psm 6",
         "--oem 3 --psm 3",
-        "--oem 3 --psm 1",
     ]
     candidates: list[str] = []
     for img in images:
@@ -331,31 +465,20 @@ def _extract_text_from_pdf_bytes(content: bytes) -> str:
     except Exception:
         pass
 
-    # 2. Try Gemini OCR for PDF if key is set
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     if gemini_key:
-        gemini_text = _extract_text_with_gemini(content)
-        if gemini_text.strip():
-            return gemini_text
+        # 2a. Small scanned PDF — send whole file to Gemini
+        if len(content) <= GEMINI_PDF_MAX_BYTES:
+            gemini_text = _extract_text_with_gemini(content)
+            if gemini_text.strip():
+                return gemini_text
+        # 2b. Large scanned PDF — Gemini OCR page-by-page (handwriting)
+        page_text = _ocr_pdf_pages(content, use_gemini=True)
+        if page_text.strip():
+            return page_text
 
-    # 3. Render pages and run image OCR
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-        tmp.write(content)
-        tmp_path = tmp.name
-
-    try:
-        try:
-            pages = convert_from_path(tmp_path)
-        except Exception:  # noqa: BLE001
-            # `pdf2image` requires Poppler on Windows; fall back to PyMuPDF rendering.
-            pages = _render_pdf_pages_with_pymupdf(content)
-        text_blocks: list[str] = []
-        for page in pages:
-            text_blocks.append(_extract_text_from_image(page, fast_mode=True))
-        return "\n".join(text_blocks)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    # 3. Final fallback: Tesseract page-by-page
+    return _ocr_pdf_pages(content, use_gemini=False)
 
 
 def _render_pdf_pages_with_pymupdf(content: bytes) -> list[Image.Image]:
